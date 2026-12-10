@@ -175,6 +175,24 @@ class ParallelWorkerResolutionTests(unittest.TestCase):
         self.assertEqual(controller.observe(300, 1.0), 1)
         self.assertEqual(controller.target_workers, 1)
 
+
+    def test_adaptive_gpu_workers_rebaseline_after_sustained_slowdown(self):
+        controller = AdaptiveGpuWorkerController(3, sample_size=2)
+        controller.observe(1000, 1.0)
+        controller.observe(1000, 1.0)  # 1 -> 2
+        controller.observe(650, 1.0)
+        controller.observe(650, 1.0)  # 2 -> 3
+        controller.observe(100, 1.0)
+        controller.observe(100, 1.0)  # unsuccessful 3 -> 2 probe
+        self.assertEqual(controller.target_workers, 2)
+        controller.observe(100, 1.0)
+        self.assertIsNone(controller.observe(100, 1.0))
+        controller.observe(100, 1.0)
+        self.assertEqual(controller.observe(100, 1.0), 1)
+        self.assertIsNone(controller.observe(100, 1.0))
+        self.assertIsNone(controller.observe(100, 1.0))
+        self.assertIsNotNone(controller.best_throughput)
+
     def test_adaptive_gpu_workers_ignore_old_generation_completions(self):
         controller = AdaptiveGpuWorkerController(3, sample_size=2)
         self.assertIsNone(
