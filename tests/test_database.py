@@ -88,6 +88,8 @@ class AudioIndexStoreTests(unittest.TestCase):
             inserted_again, _, _ = store.enqueue_duration_candidates(ids, filter_settings)
             self.assertEqual(inserted_again, 1)
             self.assertEqual(store.count_comparison_jobs(), 2)
+            self.assertEqual(store.count_comparison_jobs("cancelled"), 1)
+            self.assertEqual(store.count_comparison_jobs("pending"), 1)
 
     def test_filter_version_changes_create_distinct_reservations(self):
         with tempfile.TemporaryDirectory() as directory:

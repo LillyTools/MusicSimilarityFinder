@@ -90,7 +90,7 @@ class SettingsDialog(QDialog):
         analysis_layout.addWidget(cache_group)
 
         duration_group = QGroupBox(tr("duration_group", language))
-        duration_group.setToolTip(tr("analysis_not_connected", language))
+        duration_group.setToolTip(tr("duration_filter_note", language))
         duration_form = QFormLayout(duration_group)
         self.use_percent = QCheckBox(tr("use_percent", language))
         self.use_percent.setChecked(bool(settings["duration_filter"]["use_percent"]))

@@ -592,15 +592,16 @@ class MainWindow(QMainWindow):
         logger.warning(message)
 
     def toggle_pause(self) -> None:
-        if not self.worker or not self.scanning:
+        active_worker = self.worker if self.scanning else self.candidate_worker
+        if active_worker is None or not active_worker.isRunning():
             return
         if self.paused:
-            self.worker.resume()
+            active_worker.resume()
             self.paused = False
             self.action_pause.setText(tr("pause", self.language))
             self.status_label.setText(tr("scan_resumed", self.language))
         else:
-            self.worker.pause()
+            active_worker.pause()
             self.paused = True
             self.action_pause.setText(tr("resume", self.language))
             self.status_label.setText(tr("scan_paused", self.language))
@@ -613,6 +614,7 @@ class MainWindow(QMainWindow):
         elif self.candidate_worker and self.candidate_worker.isRunning():
             self.candidate_worker.cancel()
             self.status_label.setText(tr("candidate_queue_stop_requested", self.language))
+            self.action_pause.setEnabled(False)
             self.action_stop.setEnabled(False)
 
     def _on_scan_finished(self, files: int, errors: int, directories: int) -> None:
@@ -651,7 +653,9 @@ class MainWindow(QMainWindow):
         self.queueing_candidates = True
         self._candidate_queue_result = None
         self.action_start.setEnabled(False)
-        self.action_pause.setEnabled(False)
+        self.paused = False
+        self.action_pause.setEnabled(True)
+        self.action_pause.setText(tr("pause", self.language))
         self.action_stop.setEnabled(True)
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
@@ -686,9 +690,11 @@ class MainWindow(QMainWindow):
 
     def _on_candidate_worker_thread_finished(self) -> None:
         self.queueing_candidates = False
+        self.paused = False
         self.progress_bar.setVisible(False)
         self.action_start.setEnabled(True)
         self.action_pause.setEnabled(False)
+        self.action_pause.setText(tr("pause", self.language))
         self.action_stop.setEnabled(False)
         worker = self.candidate_worker
         self.candidate_worker = None

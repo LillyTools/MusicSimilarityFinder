@@ -152,6 +152,10 @@ class AudioIndexStore:
                     sample_rate = self._optional_int(row.get("sample_rate"))
                     channels = self._optional_int(row.get("channels"))
 
+                    previous = connection.execute(
+                        "SELECT file_id, file_revision FROM audio_files WHERE canonical_path = ?",
+                        (canonical,),
+                    ).fetchone()
                     connection.execute(
                         """
                         INSERT INTO audio_files (
@@ -206,6 +210,12 @@ class AudioIndexStore:
                             "channels": channels,
                         }
                     )
+                    if previous is not None and int(found["file_revision"]) > int(previous["file_revision"]):
+                        connection.execute(
+                            "UPDATE comparison_jobs SET state = 'cancelled', updated_at = CURRENT_TIMESTAMP "
+                            "WHERE state = 'pending' AND (file_id_low = ? OR file_id_high = ?)",
+                            (int(found["file_id"]), int(found["file_id"])),
+                        )
                     indexed.append(row)
             return indexed
         finally:
@@ -238,6 +248,7 @@ class AudioIndexStore:
         batch_size: int = 500,
         cancel_event: Event | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        checkpoint_callback: Callable[[], bool] | None = None,
     ) -> tuple[int, int, bool]:
         """Stream duration-qualified candidate pairs into SQLite with unique keys.
 
@@ -281,6 +292,8 @@ class AudioIndexStore:
             for offset in range(0, len(normalized_ids), 800):
                 if cancel_event is not None and cancel_event.is_set():
                     return inserted, considered, True
+                if checkpoint_callback is not None and not checkpoint_callback():
+                    return inserted, considered, bool(cancel_event and cancel_event.is_set())
                 group = normalized_ids[offset:offset + 800]
                 placeholders = ",".join("?" for _ in group)
                 rows = connection.execute(
@@ -292,6 +305,8 @@ class AudioIndexStore:
 
             for file_a, file_b in generate_candidate_pairs(records, duration_settings):
                 if cancel_event is not None and cancel_event.is_set():
+                    break
+                if checkpoint_callback is not None and not checkpoint_callback():
                     break
                 id_a = int(file_a["file_id"])
                 id_b = int(file_b["file_id"])

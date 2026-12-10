@@ -65,12 +65,13 @@ class UiSmokeTests(unittest.TestCase):
         settings = copy.deepcopy(DEFAULT_SETTINGS)
         settings["ui"]["language"] = "en"
         with tempfile.TemporaryDirectory() as temp_dir:
-            audio_path = Path(temp_dir) / "sample.wav"
-            with wave.open(str(audio_path), "wb") as audio_file:
-                audio_file.setnchannels(1)
-                audio_file.setsampwidth(2)
-                audio_file.setframerate(8000)
-                audio_file.writeframes(bytes(1600))
+            for filename in ("sample.wav", "copy.wav"):
+                audio_path = Path(temp_dir) / filename
+                with wave.open(str(audio_path), "wb") as audio_file:
+                    audio_file.setnchannels(1)
+                    audio_file.setsampwidth(2)
+                    audio_file.setframerate(8000)
+                    audio_file.writeframes(bytes(1600))
 
             settings["folders"] = [temp_dir]
             settings["ui"]["last_tab"] = 1
@@ -86,11 +87,11 @@ class UiSmokeTests(unittest.TestCase):
             self.assertTrue(worker.wait(5000), "Scanner did not finish in time")
             self.app.processEvents()
 
-            self.assertEqual(window.files_model.rowCount(), 1)
+            self.assertEqual(window.files_model.rowCount(), 2)
             row = window.files_model.record_at(0)
-            self.assertEqual(row["name"], "sample.wav")
+            self.assertIn(row["name"], {"sample.wav", "copy.wav"})
             self.assertIsInstance(row.get("file_id"), int)
-            self.assertEqual(window.index_store.count_files(), 1)
+            self.assertEqual(window.index_store.count_files(), 2)
             # Wait for the asynchronous duration-candidate reservation stage.
             deadline = __import__("time").monotonic() + 5
             while window.queueing_candidates and __import__("time").monotonic() < deadline:
@@ -98,7 +99,8 @@ class UiSmokeTests(unittest.TestCase):
                 __import__("time").sleep(0.01)
             self.app.processEvents()
             self.assertFalse(window.queueing_candidates)
-            self.assertEqual(window.index_store.count_comparison_jobs(), 0)
+            self.assertEqual(window.index_store.count_comparison_jobs(), 1)
+            self.assertEqual(window.index_store.count_comparison_jobs("pending"), 1)
             window.close()
             self.app.processEvents()
 
