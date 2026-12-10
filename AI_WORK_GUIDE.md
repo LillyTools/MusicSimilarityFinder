@@ -1123,8 +1123,10 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - OpenCL enumeration must not apply NVIDIA SM architecture checks to AMD or Intel devices. Respect the device vendor and report OpenCL/driver versions.
 - The OpenCL adapter initializes one context and queue for one selected device. It has no portable per-process VRAM allocator cap; report this limitation clearly. Memory use is bounded primarily by the fixed small FFT batch.
 - OpenCL initialization/kernel failures use ComputeBackendError and obey allow_cpu_fallback. A file is retried from the beginning on CPU; decoder/I/O errors must not be swallowed as GPU failures.
-- Windows uses an isolated .venv-opencl environment installed by install_opencl.bat through micromamba/conda-forge: Python 3.14, pyopencl, and precompiled pyvkfft 2025.1.1 for win-64. Then install app requirements using pip without forcing upgrades to Conda-provided NumPy, PyOpenCL, or PyVkFFT.
-- run_opencl.bat launches the application from .venv-opencl; update_opencl.bat updates only application dependencies and leaves the Conda-managed OpenCL stack unchanged.
+- Windows uses an isolated .venv-opencl environment installed by install_opencl.bat through micromamba/conda-forge: Python 3.14, pyside6/Qt, NumPy, pyopencl, and precompiled pyvkfft 2025.1.1 for win-64. Keep the Qt runtime and Python bindings in the same Conda environment; do not mix pip PySide6 wheels with Conda Qt DLLs.
+- requirements-opencl.txt contains only application packages that are not managed by Conda (Mutagen, PyAV, send2trash). Do not install the base requirements.txt into .venv-opencl because it would install pip PySide6 wheels and can cause Windows Qt DLL version collisions.
+- If repairing an existing .venv-opencl environment, uninstall pip PySide6, PySide6-Essentials, PySide6-Addons, and shiboken6 first, then force-reinstall the Conda-forge pyside6 package so its Qt DLL set is restored coherently.
+- run_opencl.bat launches the application from .venv-opencl and performs separate OpenCL and Qt GUI import checks before startup. update_opencl.bat updates only the application requirements and keeps Conda-managed Qt, NumPy, PyOpenCL, and PyVkFFT in Conda.
 - The user's AMD/NVIDIA driver must register a working OpenCL ICD. If PyOpenCL installs but cl.get_platforms() finds no platforms, keep CPU mode available and explain the vendor-driver/ICD requirement.
 - Hardware-free tests mock pyopencl and pyvkfft and compare adapter magnitudes against numpy.fft.rfft. Real AMD and NVIDIA execution and performance still require device validation.
 
@@ -1148,3 +1150,12 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - The minimum RAM budget assigned per file-analysis process is 256 MiB. Effective process count remains capped by available CPUs, CPU/IO settings, and total configured pipeline RAM.
 - This is a conservative scheduling heuristic, not a hard cap on complete process RSS. Native PyAV/FFmpeg, NumPy, Python runtime, Qt imports, OS caches, and allocator overhead are outside the MemoryBudget accounting.
 - Keep regression tests for both a 1 GiB budget (four workers if CPU and I/O allow) and a 256 MiB budget (one worker).
+
+
+## 38. OpenCL environment Qt runtime consistency
+
+- The OpenCL environment is a Conda-forge environment. Install `pyside6` from Conda-forge in the same environment as its Qt runtime; do not install `PySide6-Essentials`, `PySide6-Addons`, or `shiboken6` from pip there.
+- `requirements-opencl.txt` deliberately excludes PySide6 and NumPy. It contains only Mutagen, PyAV, and send2trash. The regular `requirements.txt` remains for the standalone venv and must not be used by `.venv-opencl`.
+- A Windows error such as `ImportError: DLL load failed while importing QtGui: The specified procedure could not be found` commonly indicates that a Qt DLL from a different installation/version was loaded. Repair by uninstalling pip Qt bindings and force-reinstalling Conda-forge `pyside6` into the existing environment.
+- Both `install_opencl.bat` and `update_opencl.bat` must verify imports from `PySide6.QtGui` and `PySide6.QtWidgets` before declaring success. `run_opencl.bat` and `check_opencl.bat` should run the same Qt import preflight before starting the app or reporting the environment as healthy.
+- Do not claim the UI starts successfully merely because PyOpenCL detects GPU devices. Qt GUI import and real OpenCL FFT execution are separate validation steps.
