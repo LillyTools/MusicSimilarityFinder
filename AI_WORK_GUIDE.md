@@ -981,7 +981,7 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 1. 실제 Windows에서 폴더/결과 UI, PyAV 코덱 지원, SQLite 캐시, 중지/재개를 확인한다.
 2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다.
 3. 랜드마크 알고리즘의 false positive/negative, precision/recall, 처리 시간, 지문 크기를 측정하고 full-recording coverage 기준을 보수적으로 정한다. 검증 전 자동 그룹화를 금지한다.
-4. BoundedTaskQueue를 decode/fingerprint/compare 단계 사이에 연결하고 producer-consumer back-pressure, 취소, 오류 복구를 통합한다.
+4. decode/fingerprint 경계의 BoundedTaskQueue가 연결되어 있다. 다음으로 labelled corpus를 저장·재생성하는 데이터셋 관리 절차를 만들고, 비교 단계 큐와 작업자 병렬화는 별도 벤치마크 후 결정한다.
 5. 검증된 기준에 따른 자동 그룹/그룹 단위 검토 UI와 waveform/spectrogram 시각화를 구현한다. A/B 순차 재생, landmark scatter plot, 개별 쌍의 manual review labels는 Results 테이블에 연결되어 있다.
 6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.
 
@@ -1047,3 +1047,13 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - `install.bat` prefers Python 3.15, 3.14, 3.13, then 3.12. Both install and update scripts reject an existing environment older than Python 3.12.
 - Use pip's `--only-binary=av` option when installing requirements. If no matching PyAV wheel exists for the selected platform/runtime, fail with a clear message instead of invoking a compiler.
 - CI must use Python 3.12 or newer to match PyAV's supported runtime floor.
+
+
+## 29. Bounded decode-to-fingerprint pipeline
+
+- `analysis_worker.py` runs a dedicated decoder producer thread per file and streams its `AudioBlock` objects through a `BoundedTaskQueue` (default capacity: 2) to the fingerprint extraction consumer running in the analysis QThread.
+- Queue capacity is fixed and small; a full queue blocks the decoder producer. This overlaps short decoder/FFT bursts without allowing decoded PCM buffers to accumulate without bound.
+- Each queued block retains its MemoryBudget reservation. The consumer releases it after extraction. If cancellation, extraction failure, or early iterator close occurs, the queue is closed, pending blocks are drained/released, and the producer is joined before the file task exits.
+- Decoder exceptions are propagated to the file-level error handler after queued blocks are drained. A partial fingerprint is not saved after a decoding error.
+- Keep pair-comparison jobs in their existing SQLite streaming iterator for now. Do not add pair-level concurrency until CPU/GIL, cache access, SQLite write contention, and RAM requirements have been benchmarked.
+- Tests cover ordering, decoder error propagation, cancellation, early consumer exit, and zero remaining MemoryBudget reservations.

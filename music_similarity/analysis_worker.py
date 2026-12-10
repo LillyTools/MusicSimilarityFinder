@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from threading import Condition, Event
-from typing import Any
+from threading import Condition, Event, Thread
+from typing import Any, Iterator
 
 from PySide6.QtCore import QThread, Signal
 
-from .audio_decoder import iter_audio_blocks
+from .audio_decoder import AudioBlock, iter_audio_blocks
+from .bounded_queue import BoundedTaskQueue
 from .audio_fingerprint import (
     DEFAULT_SAMPLE_RATE,
     FINGERPRINT_VERSION,
@@ -21,6 +22,79 @@ from .memory_budget import MemoryBudget
 from .review_export import export_reviewed_comparisons
 
 logger = logging.getLogger(__name__)
+
+
+_DECODE_QUEUE_BLOCKS = 2
+
+
+def _iter_bounded_audio_blocks(
+    path: str | Path,
+    *,
+    sample_rate: int,
+    block_seconds: float,
+    memory_budget: MemoryBudget,
+    cancel_event: Event,
+    queue_size: int = _DECODE_QUEUE_BLOCKS,
+) -> Iterator[AudioBlock]:
+    """Overlap decoding and fingerprint extraction with bounded back-pressure."""
+    queue: BoundedTaskQueue[AudioBlock] = BoundedTaskQueue(queue_size)
+    producer_errors: list[Exception] = []
+
+    def produce() -> None:
+        try:
+            for block in iter_audio_blocks(
+                path,
+                sample_rate=sample_rate,
+                block_seconds=block_seconds,
+                memory_budget=memory_budget,
+                cancel_event=cancel_event,
+            ):
+                if not queue.put(block, cancel_event=cancel_event):
+                    block.release()
+                    break
+        except Exception as exc:
+            producer_errors.append(exc)
+        finally:
+            queue.close()
+
+    producer = Thread(target=produce, name="audio-decode-producer", daemon=True)
+    producer.start()
+    try:
+        while True:
+            block = queue.get(timeout=0.1, cancel_event=cancel_event)
+            if block is None:
+                if queue.closed or cancel_event.is_set():
+                    break
+                continue
+            try:
+                yield block
+            finally:
+                # Extraction also releases this idempotent reservation. Keeping
+                # a cleanup here covers cancellation immediately after get().
+                block.release()
+                queue.task_done()
+    finally:
+        # Wake a producer blocked by back-pressure and release all queued PCM
+        # while it exits; otherwise pending blocks could starve its RAM wait.
+        queue.close()
+        while producer.is_alive():
+            pending = queue.get(timeout=0.05)
+            if pending is not None:
+                pending.release()
+                queue.task_done()
+            producer.join(0.05)
+
+        while True:
+            pending = queue.get(timeout=0)
+            if pending is None:
+                break
+            pending.release()
+            queue.task_done()
+        queue.join(timeout=1.0)
+
+    if producer_errors:
+        error = producer_errors[0]
+        raise RuntimeError(f"Audio decoding failed for {path}: {error}") from error
 
 
 class CandidateQueueWorker(QThread):
@@ -183,7 +257,7 @@ class FingerprintComparisonWorker(QThread):
                     summary["cancelled"] = True
                     break
                 try:
-                    blocks = iter_audio_blocks(
+                    blocks = _iter_bounded_audio_blocks(
                         record["path"],
                         sample_rate=DEFAULT_SAMPLE_RATE,
                         block_seconds=block_seconds,

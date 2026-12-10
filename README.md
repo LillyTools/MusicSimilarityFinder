@@ -744,8 +744,9 @@ MusicSimilarityFinder/
 - `music_similarity/memory_budget.py`는 Windows 및 POSIX에서 사용 가능한 물리 RAM을 확인하고, 자동 모드에서는 여유 메모리를 남긴 보수적 전체 파이프라인 예산을 계산한다. 직접 지정 모드는 설정한 MB를 사용한다.
 - `MemoryBudget.reserve()`는 예산이 모자라면 메모리가 반환될 때까지 기다리며, 요청 하나가 전체 한도를 넘으면 즉시 오류를 낸다. 예약 객체는 `release()` 또는 `with`로 해제하며 중복 해제는 안전하다.
 - `music_similarity/bounded_queue.py`는 고정 용량 작업 큐다. 큐가 꽉 차면 생산자가 대기하고, 종료 시에는 남은 작업을 비우거나 명시적으로 폐기할 수 있다.
-- `audio_decoder.py`는 선택적으로 MemoryBudget을 받아 디코딩 프레임과 출력 블록의 예약을 관리한다. 블록 소비자는 처리가 끝나면 `with block:` 또는 `block.release()`로 출력 버퍼 예약을 반환해야 한다.
-- MemoryBudget은 현재 스트리밍 디코더 프레임과 지문 추출의 scratch/FFT 작업 버퍼 예약에 연결되어 있다. BoundedTaskQueue는 아직 실제 worker stage 사이에 연결되지 않았다. RAM 예약은 Python 측 일부 버퍼를 대상으로 하며 FFmpeg/PyAV 내부 native 메모리나 전체 OS 메모리를 완전히 제한하지 않는다.
+- `analysis_worker.py`는 디코더 생산자와 지문 추출 소비자 사이에 크기 2의 `BoundedTaskQueue[AudioBlock]`를 연결한다. 디코더 전용 스레드가 오디오 블록을 공급하고 지문 추출이 이를 순서대로 소비한다. 큐가 가득 차면 디코더가 대기하므로 PCM 블록이 무제한 적재되지 않는다.
+- 큐에 대기하는 각 AudioBlock은 기존 MemoryBudget 예약을 유지한다. 소비 완료 시 예약을 반환하며, 취소/예외/소비자 조기 종료 시 큐를 닫고 대기 블록의 메모리를 반환한 뒤 생산자 스레드를 종료한다. 디코더 오류는 해당 파일의 지문 생성 실패로 처리해 부분 지문을 저장하지 않는다.
+- `audio_decoder.py`는 디코딩 프레임/출력 블록, fingerprint 추출은 scratch/FFT 작업 버퍼의 예약을 관리한다. RAM 예약은 Python 측 일부 버퍼를 대상으로 하며 FFmpeg/PyAV 내부 native 메모리나 전체 OS 메모리를 완전히 제한하지 않는다.
 
 
 ## 21. SQLite 파일 인덱스 및 비교 후보 예약
