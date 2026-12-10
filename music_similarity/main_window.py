@@ -295,6 +295,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
         splitter.setSizes([360, 920])
+        splitter.splitterMoved.connect(lambda *_: QTimer.singleShot(0, self._balance_file_columns))
         page_layout.addWidget(splitter)
         self.folder_splitter = splitter
         return page
@@ -546,6 +547,7 @@ class MainWindow(QMainWindow):
             roots,
             include_subfolders=bool(self.settings["scan"]["include_subfolders"]),
             include_symlinks=bool(self.settings["scan"]["include_symlinks"]),
+            language=self.language,
             parent=self,
         )
         self.worker.files_batch.connect(self._on_files_batch)
@@ -623,6 +625,8 @@ class MainWindow(QMainWindow):
             old_language = self.language
             self.settings = dialog.values
             self.language = resolve_language(self.settings["ui"].get("language", "auto"))
+            if self.worker is not None:
+                self.worker.language = self.language
             self._save_settings()
             self._retranslate_ui()
             if old_language != self.language:

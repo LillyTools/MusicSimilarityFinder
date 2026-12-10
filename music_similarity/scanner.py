@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from .i18n import tr
+
 logger = logging.getLogger(__name__)
 
 
@@ -68,12 +70,14 @@ class ScanWorker(QThread):
         roots: list[str],
         include_subfolders: bool = True,
         include_symlinks: bool = False,
+        language: str = "en",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.roots = list(roots)
         self.include_subfolders = include_subfolders
         self.include_symlinks = include_symlinks
+        self.language = language
         self._cancelled = threading.Event()
         self._pause_condition = threading.Condition()
         self._paused = False
@@ -113,11 +117,11 @@ class ScanWorker(QThread):
                 root_path = os.path.abspath(os.path.expanduser(root))
                 if not os.path.isdir(root_path):
                     errors += 1
-                    self.scan_error.emit(f"검색 폴더를 찾을 수 없습니다: {root}")
+                    self.scan_error.emit(tr("missing_search_folder", self.language, path=root))
                     continue
                 if os.path.islink(root_path) and not self.include_symlinks:
                     errors += 1
-                    self.scan_error.emit(f"심볼릭 링크 폴더는 설정에서 제외되어 있습니다: {root}")
+                    self.scan_error.emit(tr("symlink_excluded", self.language, path=root))
                     continue
 
                 stack = [root_path]
@@ -132,7 +136,7 @@ class ScanWorker(QThread):
                         directories += 1
                     except OSError as exc:
                         errors += 1
-                        self.scan_error.emit(f"폴더 접근 실패: {current} ({exc})")
+                        self.scan_error.emit(tr("folder_access_failed", self.language, path=current, error=exc))
                         continue
 
                     self.progress.emit(current, directories, discovered)
@@ -185,16 +189,16 @@ class ScanWorker(QThread):
                                         self.progress.emit(current, directories, discovered)
                                 except OSError as exc:
                                     errors += 1
-                                    self.scan_error.emit(f"파일 접근 실패: {entry.path} ({exc})")
+                                    self.scan_error.emit(tr("file_access_failed", self.language, path=entry.path, error=exc))
                     except OSError as exc:
                         errors += 1
-                        self.scan_error.emit(f"폴더 읽기 실패: {current} ({exc})")
+                        self.scan_error.emit(tr("directory_read_failed", self.language, path=current, error=exc))
 
             if batch:
                 self.files_batch.emit(batch)
         except Exception as exc:
             logger.exception("Unexpected error while scanning folders")
             errors += 1
-            self.scan_error.emit(f"검색 중 예기치 않은 오류: {exc}")
+            self.scan_error.emit(tr("unexpected_scan_error", self.language, error=exc))
         finally:
             self.scan_finished.emit(discovered, errors, directories)
