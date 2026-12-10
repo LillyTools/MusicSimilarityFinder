@@ -228,6 +228,16 @@ def extract_audio_fingerprint(
     complete recording.
     """
     extract_started = perf_counter()
+    for metric_name in (
+        "fft_attempts",
+        "fft_failed_calls",
+        "fft_lock_wait_seconds",
+        "fft_backend_service_seconds",
+        "fft_backend_attempts",
+        "fft_backend_failures",
+    ):
+        if metrics is not None:
+            metrics.setdefault(metric_name, 0)
     if sample_rate < 1 or fft_size < 256 or hop_size < 1 or hop_size > fft_size:
         raise ValueError("Invalid sample rate or FFT configuration")
     if max_frequency_hz <= 0 or max_frequency_hz >= sample_rate // 2:
