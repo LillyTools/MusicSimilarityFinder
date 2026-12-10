@@ -115,6 +115,10 @@ class ScanWorker(QThread):
                     errors += 1
                     self.scan_error.emit(f"검색 폴더를 찾을 수 없습니다: {root}")
                     continue
+                if os.path.islink(root_path) and not self.include_symlinks:
+                    errors += 1
+                    self.scan_error.emit(f"심볼릭 링크 폴더는 설정에서 제외되어 있습니다: {root}")
+                    continue
 
                 stack = [root_path]
                 while stack and self._checkpoint():

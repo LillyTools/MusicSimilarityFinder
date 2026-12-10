@@ -101,6 +101,37 @@ def load_settings() -> tuple[dict[str, Any], Path]:
             str(item) for item in settings["folders"]
             if isinstance(item, (str, os.PathLike)) and str(item).strip()
         ]
+        # Validate scalar/container types before constructing Qt controls.
+        for section in ("scan", "cache", "duration_filter", "parallel", "memory", "compute", "ui"):
+            if not isinstance(settings.get(section), dict):
+                settings[section] = copy.deepcopy(DEFAULT_SETTINGS[section])
+        for key in ("use_percent", "use_seconds"):
+            if not isinstance(settings["duration_filter"].get(key), bool):
+                settings["duration_filter"][key] = DEFAULT_SETTINGS["duration_filter"][key]
+        for key in ("max_percent", "max_seconds"):
+            try:
+                value = float(settings["duration_filter"].get(key))
+                settings["duration_filter"][key] = max(0.0, value)
+            except (TypeError, ValueError):
+                settings["duration_filter"][key] = DEFAULT_SETTINGS["duration_filter"][key]
+        for key in ("recompute_when_size_changes", "recompute_when_mtime_changes", "use_file_hash"):
+            if not isinstance(settings["cache"].get(key), bool):
+                settings["cache"][key] = DEFAULT_SETTINGS["cache"][key]
+        for key in ("include_subfolders", "include_symlinks"):
+            if not isinstance(settings["scan"].get(key), bool):
+                settings["scan"][key] = DEFAULT_SETTINGS["scan"][key]
+        if str(settings["duration_filter"].get("combine", "AND")).upper() not in ("AND", "OR"):
+            settings["duration_filter"]["combine"] = "AND"
+        if settings["memory"].get("mode") not in ("auto", "manual"):
+            settings["memory"]["mode"] = "auto"
+        try:
+            settings["memory"]["max_ram_mb"] = min(262144, max(256, int(settings["memory"]["max_ram_mb"])))
+        except (TypeError, ValueError):
+            settings["memory"]["max_ram_mb"] = DEFAULT_SETTINGS["memory"]["max_ram_mb"]
+        try:
+            settings["memory"]["audio_block_seconds"] = min(120.0, max(1.0, float(settings["memory"]["audio_block_seconds"])))
+        except (TypeError, ValueError):
+            settings["memory"]["audio_block_seconds"] = DEFAULT_SETTINGS["memory"]["audio_block_seconds"]
         return settings, settings_path
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         backup = settings_path.with_suffix(".json.broken")

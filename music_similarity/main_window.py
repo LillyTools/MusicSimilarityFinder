@@ -31,6 +31,7 @@ class MainWindow(QMainWindow):
         self.scanning = False
         self.paused = False
         self._scan_errors = 0
+        self._last_scan_summary: tuple[int, int, int] | None = None
 
         self.setWindowTitle("Music Similarity Finder")
         self.resize(
@@ -313,6 +314,7 @@ class MainWindow(QMainWindow):
         self.worker.progress.connect(self._on_scan_progress)
         self.worker.scan_error.connect(self._on_scan_error)
         self.worker.scan_finished.connect(self._on_scan_finished)
+        self.worker.finished.connect(self._on_worker_thread_finished)
         self.worker.start()
 
     def _on_files_batch(self, rows: list) -> None:
@@ -350,6 +352,10 @@ class MainWindow(QMainWindow):
             self.action_stop.setEnabled(False)
 
     def _on_scan_finished(self, files: int, errors: int, directories: int) -> None:
+        # Keep the QThread object alive until its inherited finished signal arrives.
+        self._last_scan_summary = (files, errors, directories)
+
+    def _on_worker_thread_finished(self) -> None:
         self.scanning = False
         self.paused = False
         self.progress_bar.setVisible(False)
@@ -359,13 +365,20 @@ class MainWindow(QMainWindow):
         self.action_stop.setEnabled(False)
         self._update_folder_count()
 
-        message = (
-            f"검색 완료: 오디오 파일 {files:,}개 · 폴더 {directories:,}개 · 오류 {errors:,}개"
-        )
-        self.status_label.setText(message)
-        self.analysis_log.appendPlainText(message)
-        logger.info(message)
+        if self._last_scan_summary is not None:
+            files, errors, directories = self._last_scan_summary
+            message = (
+                f"검색 완료: 오디오 파일 {files:,}개 · 폴더 {directories:,}개 · 오류 {errors:,}개"
+            )
+            self.status_label.setText(message)
+            self.analysis_log.appendPlainText(message)
+            logger.info(message)
+            self._last_scan_summary = None
+
+        worker = self.worker
         self.worker = None
+        if worker is not None:
+            worker.deleteLater()
 
     def open_settings(self) -> None:
         dialog = SettingsDialog(self.settings, self)
@@ -392,7 +405,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
-            self.worker.wait(3000)
+            if not self.worker.wait(5000):
+                QMessageBox.warning(
+                    self, "검색 작업 종료 중",
+                    "검색 작업이 아직 종료되지 않았습니다. 작업이 종료된 후 다시 닫아 주세요."
+                )
+                event.ignore()
+                return
         self.settings["ui"]["window_width"] = self.width()
         self.settings["ui"]["window_height"] = self.height()
         self._persist_folders()
