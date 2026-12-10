@@ -622,7 +622,7 @@ RAM과 VRAM은 별도의 예산으로 관리한다.
 
 처음 설치할 때는 저장소 루트의 `install.bat`을 한 번 실행한다.
 
-- Python 3.11 이상이 필요하다.
+- Python 3.12 이상이 필요하다.
 - `install.bat`은 `.venv` 가상환경을 만들고 `requirements.txt`의 라이브러리를 설치한다.
 - 라이브러리 버전 갱신은 별도의 `update.bat`을 실행한다.
 - 평소 프로그램 실행은 `run.bat`만 사용한다. `run.bat`은 설치/업데이트를 수행하지 않고 이미 준비된 가상환경으로 `app.py`만 실행한다.
@@ -817,3 +817,12 @@ CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨�
 - Windows 앱 아이콘은 `assets/music-similarity-finder.svg`의 벡터 SVG 리소스를 사용한다. `QApplication`과 메인 창에 설정되어 제목 표시줄 및 작업 표시줄 아이콘으로 표시된다.
 - PyAV(`av`)는 `requirements.txt`의 필수 분석 의존성이다. 실행 환경에서 빠져 있어도 앱 모듈 import 단계에서 전체 프로그램이 종료되지 않도록 오디오 디코더 함수가 실제 호출될 때 PyAV를 가져온다.
 - PyAV가 없으면 시작 시 안내 창을 띄우며, 지문 디코딩 시에도 `update.bat` 실행을 지시하는 명확한 오류를 발생시킨다. `run.bat`은 설치를 자동 수행하지 않고 앱만 실행하는 원칙을 유지한다.
+
+
+## 28. PyAV 바이너리 휠 및 Python 버전
+
+- 오디오 디코더는 PyAV `av>=19.0.2,<20`을 사용한다. PyAV 19 계열은 Python 3.12 이상을 요구한다.
+- Windows x64에서는 PyAV 19.0.2의 `cp312-abi3-win_amd64` 휠을 사용한다. CPython 3.15에서도 안정 ABI 휠을 사용할 수 있으므로 PyAV를 C++로 직접 빌드할 필요가 없다.
+- `install.bat`은 Python 3.15, 3.14, 3.13, 3.12 순으로 탐색한다. 기존 `.venv`도 Python 3.12 이상인지 확인한다.
+- `update.bat` 및 `install.bat`은 `--only-binary=av`를 사용해 PyAV 소스 빌드를 시도하지 않는다. 지원되는 바이너리 휠이 없으면 C++ 컴파일을 시작하는 대신 설치 오류를 알린다.
+- Python 3.11 이하의 기존 가상환경은 재사용하지 않는다. 해당 환경을 제거하고 Python 3.12 이상으로 `install.bat`을 실행해야 한다.

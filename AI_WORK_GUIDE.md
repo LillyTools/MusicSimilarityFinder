@@ -933,7 +933,7 @@ settings.json에 다음과 같은 필드를 추가할 수 있다. 이는 예시�
 
 Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `install.bat`을 실행한다.
 
-- `install.bat`: Python 3.11 이상을 찾고 `.venv`를 생성한 뒤 pip 및 `requirements.txt`의 라이브러리를 설치한다.
+- `install.bat`: Python 3.12 이상을 찾고 `.venv`를 생성한 뒤 pip 및 `requirements.txt`의 라이브러리를 설치한다.
 - `update.bat`: 기존 `.venv`를 대상으로 pip와 `requirements.txt`의 라이브러리를 업데이트한다.
 - `run.bat`: 설치/업데이트를 절대 수행하지 않는다. 준비된 `.venv\Scripts\python.exe`로 `app.py`만 실행한다. 가상환경이 없으면 `install.bat` 실행 안내 후 종료한다.
 - 개인 PC 경로를 하드코딩하지 않는다.
@@ -1038,3 +1038,12 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - PyAV (`av`) remains a required package in `requirements.txt`, but do not import it at module import time. Import it inside the actual audio decoding function so a missing optional runtime installation does not prevent the folder scanner and UI from starting.
 - When PyAV is missing, show a localized startup warning and raise an actionable decoder error directing the user to run `update.bat`. Keep `run.bat` as a pure application launcher; never install packages from it.
 - Keep a regression test that blocks the `av` import and verifies the decoder reports the recovery command.
+
+
+## 28. PyAV wheel and Python runtime policy
+
+- The decoder dependency is `av>=19.0.2,<20`. PyAV 19 requires Python 3.12 or newer.
+- On Windows x64, PyAV 19.0.2 publishes a `cp312-abi3-win_amd64` wheel. The stable ABI wheel is usable by CPython 3.15; do not force a source build or require Visual C++ Build Tools for a normal install.
+- `install.bat` prefers Python 3.15, 3.14, 3.13, then 3.12. Both install and update scripts reject an existing environment older than Python 3.12.
+- Use pip's `--only-binary=av` option when installing requirements. If no matching PyAV wheel exists for the selected platform/runtime, fail with a clear message instead of invoking a compiler.
+- CI must use Python 3.12 or newer to match PyAV's supported runtime floor.
