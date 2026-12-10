@@ -754,6 +754,16 @@ class FingerprintComparisonWorker(QThread):
             gpu_memory_mb = int(self.compute_settings.get("max_vram_mb", 0) or 0)
             allow_cpu_fallback = bool(self.compute_settings.get("allow_cpu_fallback", True))
             gpu_backends: dict[str, Any] = {}
+            configured_opencl_queues = self.compute_settings.get("opencl_queues", 2)
+            try:
+                configured_opencl_queues = min(4, max(1, int(configured_opencl_queues)))
+            except (TypeError, ValueError):
+                configured_opencl_queues = 2
+            opencl_queue_limit = min(
+                configured_opencl_queues,
+                resolve_gpu_worker_count(self.parallel_settings, budget.limit_bytes),
+                max(1, len(files)),
+            )
             if selected_compute_devices != ["cpu"] and files:
                 backend_errors: list[str] = []
                 for device_id in selected_compute_devices:
@@ -767,6 +777,7 @@ class FingerprintComparisonWorker(QThread):
                             backend = OpenClFftBackend(
                                 device_id,
                                 max_memory_mb=gpu_memory_mb,
+                                queue_count=opencl_queue_limit,
                             )
                         else:
                             raise ComputeBackendError(
@@ -844,17 +855,30 @@ class FingerprintComparisonWorker(QThread):
                     worker_limit,
                 )
             for device_id, backend in gpu_backends.items():
+                queue_note = (
+                    f" · {int(getattr(backend, 'queue_count', 1) or 1)} OpenCL queue(s)"
+                    if hasattr(backend, "queue_count") else ""
+                )
                 logger.info(
-                    "GPU worker target: %s (%s)",
+                    "GPU worker target: %s (%s%s)",
                     device_id,
                     f"{getattr(backend, 'device_name', 'GPU')} · "
                     f"{int(getattr(backend, 'compute_units', 0) or 0)} CU",
+                    queue_note,
                 )
             if using_gpu:
+                total_execution_queues = sum(
+                    int(getattr(backend, "queue_count", 1) or 1)
+                    for backend in gpu_backends.values()
+                )
                 logger.info(
-                    "Using %d independent GPU context/queue(s); file tasks are distributed "
-                    "across devices, with each device's FFT operations serialized independently",
+                    "Using %d GPU execution queue(s) across %d device(s); OpenCL queues per device=%s",
+                    total_execution_queues,
                     len(gpu_backends),
+                    ", ".join(
+                        f"{device_id}:{int(getattr(backend, 'queue_count', 1) or 1)}"
+                        for device_id, backend in gpu_backends.items()
+                    ) or "CUDA serialized",
                 )
             self.progress.emit("workers", worker_count, worker_limit)
 
@@ -1118,10 +1142,25 @@ class FingerprintComparisonWorker(QThread):
                             total_fft_attempts += attempts_count
                             total_fft_failures += failures
                             total_attempted_fft_frames += attempted_frames
+                            queue_stats_method = getattr(backend, "queue_stats", None)
+                            if callable(queue_stats_method):
+                                for queue_stats in queue_stats_method():
+                                    logger.info(
+                                        "OpenCL queue activity: %s queue=%d | calls=%d | attempts=%d | failures=%d | frames=%d | lock_wait=%.2fs | backend_service=%.2fs",
+                                        device_id,
+                                        int(queue_stats.get("queue_index", 0)),
+                                        int(queue_stats.get("calls", 0)),
+                                        int(queue_stats.get("attempts", 0)),
+                                        int(queue_stats.get("failures", 0)),
+                                        int(queue_stats.get("frames", 0)),
+                                        float(queue_stats.get("lock_wait_seconds", 0.0)),
+                                        float(queue_stats.get("service_seconds", 0.0)),
+                                    )
                             logger.info(
-                                "GPU FFT activity: %s (%s) | calls=%d | attempts=%d | failures=%d | frames=%d | attempted_frames=%d | avg_batch=%.1f | lock_wait=%.2fs | backend_time=%.2fs | extraction_wall=%.2fs | backend_activity=%.1f%%",
+                                "GPU FFT activity: %s (%s) | queues=%d | calls=%d | attempts=%d | failures=%d | frames=%d | attempted_frames=%d | avg_batch=%.1f | lock_wait=%.2fs | backend_time=%.2fs | extraction_wall=%.2fs | backend_activity=%.1f%%",
                                 device_id,
                                 getattr(backend, "device_name", "GPU"),
+                                int(getattr(backend, "queue_count", 1) or 1),
                                 calls,
                                 attempts_count,
                                 failures,
@@ -1137,9 +1176,14 @@ class FingerprintComparisonWorker(QThread):
                             100.0,
                             total_backend_seconds / gpu_stage_seconds * 100.0,
                         )
+                        total_execution_queues = sum(
+                            int(getattr(backend, "queue_count", 1) or 1)
+                            for backend in gpu_backends.values()
+                        )
                         logger.info(
-                            "GPU FFT aggregate: devices=%d | calls=%d | attempts=%d | failures=%d | frames=%d | attempted_frames=%d | lock_wait=%.2fs | backend_service=%.2fs | extraction_wall=%.2fs | summed_backend_activity=%.1f%%",
+                            "GPU FFT aggregate: devices=%d | queues=%d | calls=%d | attempts=%d | failures=%d | frames=%d | attempted_frames=%d | lock_wait=%.2fs | backend_service=%.2fs | extraction_wall=%.2fs | summed_backend_activity=%.1f%%",
                             len(gpu_backends),
+                            total_execution_queues,
                             total_fft_calls,
                             total_fft_attempts,
                             total_fft_failures,
