@@ -823,9 +823,17 @@ class AudioIndexStore:
         limit: int = 2000,
         *,
         fingerprint_version: str | None = None,
+        min_similarity_percent: float = 0.0,
     ) -> list[dict[str, Any]]:
-        """Return recent high-overlap rows for the virtualized Results table."""
+        """Return recent results meeting an optional minimum score threshold."""
         maximum = min(10000, max(1, int(limit)))
+        try:
+            minimum_similarity = float(min_similarity_percent)
+            if not math.isfinite(minimum_similarity):
+                minimum_similarity = 0.0
+        except (TypeError, ValueError, OverflowError):
+            minimum_similarity = 0.0
+        minimum_similarity = min(100.0, max(0.0, minimum_similarity))
         connection = self._connect()
         try:
             rows = connection.execute(
@@ -848,11 +856,15 @@ class AudioIndexStore:
                 JOIN audio_files low ON low.file_id = r.file_id_low
                 JOIN audio_files high ON high.file_id = r.file_id_high
                 WHERE (? IS NULL OR r.fingerprint_version = ?)
+                    AND r.similarity_score * 100.0 >= ?
                 ORDER BY r.similarity_score DESC, r.matched_landmarks DESC,
                     r.created_at DESC
                 LIMIT ?
                 """,
-                (fingerprint_version, fingerprint_version, maximum),
+                (
+                    fingerprint_version, fingerprint_version,
+                    minimum_similarity, maximum,
+                ),
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
