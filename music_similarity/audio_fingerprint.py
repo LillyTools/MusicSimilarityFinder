@@ -265,7 +265,7 @@ def extract_audio_fingerprint(
         frame_values = np.frombuffer(positions.tobytes(), dtype="<u4")
         landmarks = np.column_stack((hash_values, frame_values)).astype(np.uint32, copy=False)
         order = np.lexsort((landmarks[:, 1], landmarks[:, 0]))
-        landmarks = landmarks[order]
+        landmarks = np.unique(landmarks[order], axis=0)
     else:
         landmarks = np.empty((0, 2), dtype=np.uint32)
 

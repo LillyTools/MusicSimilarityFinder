@@ -710,6 +710,48 @@ class AudioIndexStore:
 
 
 
+
+
+    def count_pending_fingerprint_files(
+        self,
+        file_ids: Sequence[int],
+        *,
+        candidate_version: str,
+    ) -> int:
+        """Count distinct current file revisions participating in pending pairs."""
+        if not file_ids:
+            return 0
+        connection = self._connect()
+        try:
+            self._populate_scan_scope(connection, file_ids)
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total FROM (
+                    SELECT f.file_id
+                    FROM comparison_jobs j
+                    JOIN current_scan_file_ids scope_low ON scope_low.file_id = j.file_id_low
+                    JOIN current_scan_file_ids scope_high ON scope_high.file_id = j.file_id_high
+                    JOIN audio_files f
+                        ON f.file_id = j.file_id_low
+                        AND f.file_revision = j.file_revision_low
+                    WHERE j.state = 'pending' AND j.algorithm_version = ?
+                    UNION
+                    SELECT f.file_id
+                    FROM comparison_jobs j
+                    JOIN current_scan_file_ids scope_low ON scope_low.file_id = j.file_id_low
+                    JOIN current_scan_file_ids scope_high ON scope_high.file_id = j.file_id_high
+                    JOIN audio_files f
+                        ON f.file_id = j.file_id_high
+                        AND f.file_revision = j.file_revision_high
+                    WHERE j.state = 'pending' AND j.algorithm_version = ?
+                )
+                """,
+                (candidate_version, candidate_version),
+            ).fetchone()
+            return int(row["total"])
+        finally:
+            connection.close()
+
     def count_pending_comparison_jobs(
         self,
         file_ids: Sequence[int],

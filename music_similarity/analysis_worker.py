@@ -10,6 +10,7 @@ from PySide6.QtCore import QThread, Signal
 
 from .audio_decoder import iter_audio_blocks
 from .audio_fingerprint import (
+    DEFAULT_SAMPLE_RATE,
     FINGERPRINT_VERSION,
     AudioFingerprint,
     compare_audio_fingerprints,
@@ -161,12 +162,17 @@ class FingerprintComparisonWorker(QThread):
                 self.duration_settings,
                 FINGERPRINT_VERSION,
             )
+            total_participating_files = store.count_pending_fingerprint_files(
+                self.file_ids,
+                candidate_version=candidate_version,
+            )
             files = store.list_pending_fingerprint_files(
                 self.file_ids,
                 candidate_version=candidate_version,
                 fingerprint_version=FINGERPRINT_VERSION,
             )
-            summary["files_total"] = len(files)
+            summary["files_total"] = total_participating_files
+            summary["files_reused"] = max(0, total_participating_files - len(files))
             budget = MemoryBudget.from_settings(self.memory_settings)
             block_seconds = float(self.memory_settings.get("audio_block_seconds", 10.0))
             failed_files: dict[int, str] = {}
@@ -178,14 +184,14 @@ class FingerprintComparisonWorker(QThread):
                 try:
                     blocks = iter_audio_blocks(
                         record["path"],
-                        sample_rate=FINGERPRINT_VERSION and 22_050,
+                        sample_rate=DEFAULT_SAMPLE_RATE,
                         block_seconds=block_seconds,
                         memory_budget=budget,
                         cancel_event=self._cancelled,
                     )
                     fingerprint = extract_audio_fingerprint(
                         blocks,
-                        sample_rate=22_050,
+                        sample_rate=DEFAULT_SAMPLE_RATE,
                         memory_budget=budget,
                         cancel_event=self._cancelled,
                     )
@@ -207,7 +213,11 @@ class FingerprintComparisonWorker(QThread):
                     failed_files[int(record["file_id"])] = str(exc)
                     summary["file_errors"] += 1
                     logger.exception("Fingerprint extraction failed for %s", record["path"])
-                self.progress.emit("fingerprint", index, len(files))
+                self.progress.emit(
+                    "fingerprint",
+                    summary["files_reused"] + index,
+                    summary["files_total"],
+                )
 
             if not summary["cancelled"]:
                 summary["pairs_total"] = store.count_pending_comparison_jobs(
@@ -267,7 +277,7 @@ class FingerprintComparisonWorker(QThread):
                         store.fail_comparison_job(int(job["comparison_id"]), str(exc))
                         summary["pair_errors"] += 1
                         logger.exception("Fingerprint pair comparison failed for job %s", job["comparison_id"])
-                    if len(cache) > 8:
+                    if len(cache) > 4:
                         cache.pop(next(iter(cache)))
                     self.progress.emit("comparison", index, int(summary["pairs_total"]))
 
