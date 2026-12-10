@@ -1464,7 +1464,12 @@ class MainWindow(QMainWindow):
     def _on_fingerprint_progress(self, stage: str, processed: int, total: int) -> None:
         if stage == "workers":
             self.status_label.setText(
-                tr("fingerprint_workers_active", self.language, workers=processed)
+                tr(
+                    "fingerprint_workers_active",
+                    self.language,
+                    workers=processed,
+                    maximum=total,
+                )
             )
             return
         if stage == "comparison_workers":
