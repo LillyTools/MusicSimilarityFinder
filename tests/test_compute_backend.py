@@ -7,6 +7,14 @@ from music_similarity.compute_backend import resolve_compute_device, resolve_com
 
 class ComputeDeviceResolutionTests(unittest.TestCase):
 
+    def test_backend_source_exposes_fft_performance_counters(self):
+        from pathlib import Path
+        source = Path(__file__).resolve().parents[1] / "music_similarity" / "compute_backend.py"
+        text = source.read_text(encoding="utf-8")
+        self.assertEqual(text.count("def performance_stats("), 2)
+        self.assertIn("_performance_frames += int(frames.shape[0])", text)
+        self.assertIn("_performance_seconds += perf_counter() - started", text)
+
     def test_auto_returns_all_native_cuda_devices(self):
         devices = [
             {"device": "cuda:0", "name": "GPU 0", "backend": "cuda"},
