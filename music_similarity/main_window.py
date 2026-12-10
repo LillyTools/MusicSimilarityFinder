@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import resolve_language, tr
+from .analysis_worker import CandidateQueueWorker
+from .database import AudioIndexStore
 from .models import AudioFilesModel
 from .scanner import ScanWorker
 from .settings import save_settings
@@ -107,6 +109,15 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings
         self.settings_path = settings_path
+        self.index_store: AudioIndexStore | None = None
+        try:
+            self.index_store = AudioIndexStore(settings_path.with_name("audio_index.sqlite3"))
+        except Exception:
+            logger.exception("Could not initialize the persistent audio index")
+        self._scanned_file_ids: set[int] = set()
+        self.candidate_worker: CandidateQueueWorker | None = None
+        self.queueing_candidates = False
+        self._candidate_queue_result: tuple[int, int, bool] | None = None
         self.language = resolve_language(settings.get("ui", {}).get("language", "auto"))
         self.worker: ScanWorker | None = None
         self.scanning = False
@@ -516,7 +527,7 @@ class MainWindow(QMainWindow):
         )
 
     def start_scan(self) -> None:
-        if self.scanning:
+        if self.scanning or self.queueing_candidates:
             return
         roots = self._selected_folders()
         if not roots:
@@ -530,6 +541,7 @@ class MainWindow(QMainWindow):
         # scan starts, even when the previous session ended on Results/Analysis.
         self.tabs.setCurrentWidget(self.folder_tab)
         self.files_model.clear()
+        self._scanned_file_ids.clear()
         self.scanning = True
         self.paused = False
         self.action_start.setEnabled(False)
@@ -556,7 +568,18 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _on_files_batch(self, rows: list) -> None:
-        self.files_model.append_rows(rows)
+        display_rows = rows
+        if self.index_store is not None:
+            try:
+                display_rows = self.index_store.upsert_audio_files(rows)
+                self._scanned_file_ids.update(
+                    int(row["file_id"]) for row in display_rows if row.get("file_id") is not None
+                )
+            except Exception:
+                logger.exception("Could not persist scanned audio file metadata")
+                self.index_store = None
+                self.analysis_log.appendPlainText(tr("audio_index_error", self.language))
+        self.files_model.append_rows(display_rows)
         self._update_folder_count()
 
     def _on_scan_progress(self, current_path: str, directories: int, files: int) -> None:
@@ -587,6 +610,10 @@ class MainWindow(QMainWindow):
             self.worker.cancel()
             self.status_label.setText(tr("scan_stop_requested", self.language))
             self.action_stop.setEnabled(False)
+        elif self.candidate_worker and self.candidate_worker.isRunning():
+            self.candidate_worker.cancel()
+            self.status_label.setText(tr("candidate_queue_stop_requested", self.language))
+            self.action_stop.setEnabled(False)
 
     def _on_scan_finished(self, files: int, errors: int, directories: int) -> None:
         self._last_scan_summary = (files, errors, directories)
@@ -616,6 +643,68 @@ class MainWindow(QMainWindow):
         self.worker = None
         if worker is not None:
             worker.deleteLater()
+        self._start_candidate_queue()
+
+    def _start_candidate_queue(self) -> None:
+        if self.index_store is None or not self._scanned_file_ids:
+            return
+        self.queueing_candidates = True
+        self._candidate_queue_result = None
+        self.action_start.setEnabled(False)
+        self.action_pause.setEnabled(False)
+        self.action_stop.setEnabled(True)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.status_label.setText(tr("candidate_queue_started", self.language))
+        self.analysis_log.appendPlainText(tr("candidate_queue_started", self.language))
+
+        self.candidate_worker = CandidateQueueWorker(
+            self.index_store.database_path,
+            sorted(self._scanned_file_ids),
+            dict(self.settings.get("duration_filter", {})),
+            parent=self,
+        )
+        self.candidate_worker.progress.connect(self._on_candidate_queue_progress)
+        self.candidate_worker.completed.connect(self._on_candidate_queue_completed)
+        self.candidate_worker.failed.connect(self._on_candidate_queue_failed)
+        self.candidate_worker.finished.connect(self._on_candidate_worker_thread_finished)
+        self.candidate_worker.start()
+
+    def _on_candidate_queue_progress(self, processed: int, inserted: int) -> None:
+        self.status_label.setText(
+            tr("candidate_queue_progress", self.language, processed=processed, inserted=inserted)
+        )
+
+    def _on_candidate_queue_completed(self, inserted: int, considered: int, cancelled: bool) -> None:
+        self._candidate_queue_result = (inserted, considered, cancelled)
+
+    def _on_candidate_queue_failed(self, message: str) -> None:
+        logger.exception("Candidate queue failed: %s", message)
+        self.analysis_log.appendPlainText(
+            tr("candidate_queue_error", self.language, error=message)
+        )
+
+    def _on_candidate_worker_thread_finished(self) -> None:
+        self.queueing_candidates = False
+        self.progress_bar.setVisible(False)
+        self.action_start.setEnabled(True)
+        self.action_pause.setEnabled(False)
+        self.action_stop.setEnabled(False)
+        worker = self.candidate_worker
+        self.candidate_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+        if self._candidate_queue_result is not None:
+            inserted, considered, cancelled = self._candidate_queue_result
+            key = "candidate_queue_cancelled" if cancelled else "candidate_queue_finished"
+            message = tr(
+                key, self.language, inserted=inserted, considered=considered
+            )
+            self.status_label.setText(message)
+            self.analysis_log.appendPlainText(message)
+            logger.info(message)
+        self._candidate_queue_result = None
 
     def open_settings(self) -> None:
         dialog = SettingsDialog(self.settings, self.language, self)
@@ -659,6 +748,15 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._balance_file_columns)
 
     def closeEvent(self, event) -> None:
+        if self.candidate_worker and self.candidate_worker.isRunning():
+            self.candidate_worker.cancel()
+            if not self.candidate_worker.wait(5000):
+                QMessageBox.warning(
+                    self, tr("scanner_shutdown_title", self.language),
+                    tr("scanner_shutdown_message", self.language),
+                )
+                event.ignore()
+                return
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             if not self.worker.wait(5000):

@@ -89,6 +89,16 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(window.files_model.rowCount(), 1)
             row = window.files_model.record_at(0)
             self.assertEqual(row["name"], "sample.wav")
+            self.assertIsInstance(row.get("file_id"), int)
+            self.assertEqual(window.index_store.count_files(), 1)
+            # Wait for the asynchronous duration-candidate reservation stage.
+            deadline = __import__("time").monotonic() + 5
+            while window.queueing_candidates and __import__("time").monotonic() < deadline:
+                self.app.processEvents()
+                __import__("time").sleep(0.01)
+            self.app.processEvents()
+            self.assertFalse(window.queueing_candidates)
+            self.assertEqual(window.index_store.count_comparison_jobs(), 0)
             window.close()
             self.app.processEvents()
 
