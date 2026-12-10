@@ -158,6 +158,13 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(window.index_store.count_comparison_results(), 1)
             self.assertEqual(window.results_model.rowCount(), 1)
             window.results_view.setCurrentIndex(window.results_model.index(0, 0))
+            self.app.processEvents()
+            self.assertTrue(window.review_same_button.isEnabled())
+            window.review_same_button.click()
+            self.app.processEvents()
+            self.assertEqual(window.results_model.record_at(0)["review_status"], "same_recording")
+            self.assertEqual(window.index_store.count_comparison_reviews("same_recording"), 1)
+            window.results_view.setCurrentIndex(window.results_model.index(0, 0))
             preview_deadline = __import__("time").monotonic() + 5
             while window.fingerprint_preview_worker is not None and __import__("time").monotonic() < preview_deadline:
                 self.app.processEvents()

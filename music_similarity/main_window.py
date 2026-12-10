@@ -387,6 +387,31 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self.results_view, 1)
 
+        review_group = QGroupBox()
+        self.review_group = review_group
+        review_layout = QVBoxLayout(review_group)
+        self.review_status_label = QLabel()
+        review_layout.addWidget(self.review_status_label)
+        review_buttons = QHBoxLayout()
+        self.review_same_button = QPushButton()
+        self.review_different_button = QPushButton()
+        self.review_hold_button = QPushButton()
+        self.review_reset_button = QPushButton()
+        self.review_same_button.clicked.connect(lambda: self._set_selected_review_status("same_recording"))
+        self.review_different_button.clicked.connect(lambda: self._set_selected_review_status("different_recording"))
+        self.review_hold_button.clicked.connect(lambda: self._set_selected_review_status("hold"))
+        self.review_reset_button.clicked.connect(lambda: self._set_selected_review_status("unreviewed"))
+        for button in (
+            self.review_same_button,
+            self.review_different_button,
+            self.review_hold_button,
+            self.review_reset_button,
+        ):
+            button.setEnabled(False)
+            review_buttons.addWidget(button)
+        review_layout.addLayout(review_buttons)
+        layout.addWidget(review_group)
+
         playback_group = QGroupBox()
         self.playback_group = playback_group
         playback_layout = QVBoxLayout(playback_group)
@@ -481,6 +506,11 @@ class MainWindow(QMainWindow):
         self.folder_list.setHeaderLabels([tr("target_folders", language)])
         self.file_heading.setText(tr("target_files", language))
         self.results_title.setText(tr("results_title", language))
+        self.review_group.setTitle(tr("review_group", language))
+        self.review_same_button.setText(tr("review_mark_same", language))
+        self.review_different_button.setText(tr("review_mark_different", language))
+        self.review_hold_button.setText(tr("review_mark_hold", language))
+        self.review_reset_button.setText(tr("review_mark_unreviewed", language))
         self.playback_group.setTitle(tr("playback_group", language))
         self.fingerprint_plot_title.setText(tr("fingerprint_plot_title", language))
         self.fingerprint_plot.set_language(language)
@@ -883,6 +913,12 @@ class MainWindow(QMainWindow):
             self.playback_selection_label.setToolTip("")
             self.play_a_button.setEnabled(False)
             self.play_b_button.setEnabled(False)
+            self.review_status_label.setText(tr("review_select_result", self.language))
+            for button in (
+                self.review_same_button, self.review_different_button,
+                self.review_hold_button, self.review_reset_button,
+            ):
+                button.setEnabled(False)
             return
 
         name_a = str(record.get("name_low") or Path(str(record.get("path_low") or "")).name)
@@ -895,6 +931,20 @@ class MainWindow(QMainWindow):
         )
         self.play_a_button.setEnabled(bool(record.get("path_low")))
         self.play_b_button.setEnabled(bool(record.get("path_high")))
+        review_status = str(record.get("review_status", "unreviewed"))
+        self.review_status_label.setText(
+            tr(
+                "review_current_status",
+                self.language,
+                status=tr("review_" + review_status, self.language),
+                reviewed_at=record.get("reviewed_at") or tr("review_never", self.language),
+            )
+        )
+        for button in (
+            self.review_same_button, self.review_different_button,
+            self.review_hold_button, self.review_reset_button,
+        ):
+            button.setEnabled(True)
         self._selected_comparison_id = int(record.get("comparison_id", -1))
         self._pending_fingerprint_preview = dict(record)
         self.fingerprint_plot.set_message(
@@ -923,6 +973,48 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_fingerprint_preview_failed)
         worker.finished.connect(self._on_fingerprint_preview_worker_finished)
         worker.start()
+
+
+
+    def _set_selected_review_status(self, status: str) -> None:
+        row_index = self.results_view.currentIndex().row()
+        record = self.results_model.record_at(row_index)
+        if record is None or self.index_store is None:
+            return
+
+        comparison_id = int(record.get("comparison_id", -1))
+        try:
+            updated = self.index_store.set_comparison_review_status(
+                comparison_id,
+                status,
+            )
+        except Exception as exc:
+            logger.exception("Could not save comparison review status")
+            self.statusBar().showMessage(
+                tr("review_save_error", self.language, error=exc),
+                8000,
+            )
+            return
+        if not updated:
+            self.statusBar().showMessage(tr("review_result_missing", self.language), 5000)
+            return
+
+        reviewed_at = None if status == "unreviewed" else tr("review_saved_now", self.language)
+        self.results_model.update_review_status(comparison_id, status, reviewed_at)
+        record["review_status"] = status
+        record["reviewed_at"] = reviewed_at
+        self.review_status_label.setText(
+            tr(
+                "review_current_status",
+                self.language,
+                status=tr("review_" + status, self.language),
+                reviewed_at=reviewed_at or tr("review_never", self.language),
+            )
+        )
+        self.statusBar().showMessage(
+            tr("review_saved", self.language, status=tr("review_" + status, self.language)),
+            4000,
+        )
 
     def _on_fingerprint_preview_completed(self, result: dict) -> None:
         if int(result.get("comparison_id", -1)) != self._selected_comparison_id:

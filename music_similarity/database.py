@@ -139,15 +139,28 @@ class AudioIndexStore:
                         coverage_high REAL NOT NULL CHECK(coverage_high >= 0 AND coverage_high <= 1),
                         matched_landmarks INTEGER NOT NULL CHECK(matched_landmarks >= 0),
                         alignment_offset_seconds REAL NOT NULL,
+                        review_status TEXT NOT NULL DEFAULT 'unreviewed' CHECK(review_status IN ('unreviewed', 'same_recording', 'different_recording', 'hold')),
+                        reviewed_at TEXT,
+                        review_note TEXT,
                         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                     )
                     """
+                )
+                result_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(comparison_results)")}
+                if "review_status" not in result_columns:
+                    connection.execute("ALTER TABLE comparison_results ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unreviewed' CHECK(review_status IN ('unreviewed', 'same_recording', 'different_recording', 'hold'))")
+                if "reviewed_at" not in result_columns:
+                    connection.execute("ALTER TABLE comparison_results ADD COLUMN reviewed_at TEXT")
+                if "review_note" not in result_columns:
+                    connection.execute("ALTER TABLE comparison_results ADD COLUMN review_note TEXT")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comparison_results_review ON comparison_results(review_status, similarity_score DESC)"
                 )
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_comparison_results_score "
                     "ON comparison_results(similarity_score DESC, created_at DESC)"
                 )
-                connection.execute("PRAGMA user_version = 4")
+                connection.execute("PRAGMA user_version = 5")
         finally:
             connection.close()
 
@@ -701,6 +714,7 @@ class AudioIndexStore:
                     r.file_id_low, r.file_id_high,
                     r.file_revision_low, r.file_revision_high,
                     r.fingerprint_version,
+                    r.review_status, r.reviewed_at, r.review_note,
                     low.name AS name_low, low.path AS path_low,
                     high.name AS name_high, high.path AS path_high
                 FROM comparison_results r
@@ -714,6 +728,53 @@ class AudioIndexStore:
                 (fingerprint_version, fingerprint_version, maximum),
             ).fetchall()
             return [dict(row) for row in rows]
+        finally:
+            connection.close()
+
+
+
+    def set_comparison_review_status(
+        self, comparison_id: int, review_status: str, *, note: str | None = None
+    ) -> bool:
+        """Persist a human review label without changing fingerprint scores."""
+        allowed = {"unreviewed", "same_recording", "different_recording", "hold"}
+        status = str(review_status)
+        if status not in allowed:
+            raise ValueError("Unsupported comparison review status: " + status)
+        connection = self._connect()
+        try:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE comparison_results
+                    SET review_status = ?,
+                        reviewed_at = CASE WHEN ? = 'unreviewed'
+                            THEN NULL ELSE CURRENT_TIMESTAMP END,
+                        review_note = ?
+                    WHERE comparison_id = ?
+                    """,
+                    (status, status, None if note is None else str(note)[:2000], int(comparison_id)),
+                )
+                return cursor.rowcount > 0
+        finally:
+            connection.close()
+
+    def count_comparison_reviews(self, review_status: str | None = None) -> int:
+        """Count reviewed rows, optionally filtered by a review status."""
+        connection = self._connect()
+        try:
+            if review_status is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM comparison_results WHERE review_status != 'unreviewed'"
+                ).fetchone()
+            else:
+                if review_status not in {"unreviewed", "same_recording", "different_recording", "hold"}:
+                    raise ValueError("Unsupported comparison review status: " + str(review_status))
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM comparison_results WHERE review_status = ?",
+                    (review_status,),
+                ).fetchone()
+            return int(row["total"])
         finally:
             connection.close()
 

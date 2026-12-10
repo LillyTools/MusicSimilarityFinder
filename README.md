@@ -659,6 +659,7 @@ py -3.12 -m venv .venv
 - 실험용 spectral-landmark fingerprint 추출 및 revision/version별 지문 캐시
 - 후보 쌍 지문 비교, experimental similarity/coverage/offset 결과 저장 및 결과 표 표시
 - 결과 행별 파일 A/B 순차 재생, 일시정지/재개/정지 및 재생 위치 탐색
+- 사용자 검토 상태(같은 녹음/다른 녹음/보류/미검토) 및 검토 시각 SQLite 저장
 - 파일 크기/수정 시간 캐시 재검사 옵션의 독립적 적용
 
 ### 아직 구현되지 않은 기능
@@ -669,7 +670,7 @@ py -3.12 -m venv .venv
 
 - 동일 녹음의 재인코딩, 샘플레이트 변환, 음량 차이, 무음 추가/삭제를 포함한 양성 데이터셋과 다른 녹음/커버/리믹스 음성 데이터셋을 통한 정확도 검증
 - 부분 구간만 일치하는 다른 녹음을 배제하기 위한 보수적인 전체 녹음 coverage 규칙 및 threshold 보정
-- 검증된 기준에 따른 자동 그룹 생성, 그룹별 검토/확인/보류 상태
+- 검증된 기준에 따른 자동 그룹 생성 및 그룹 단위 검토 UI
 - 파형/스펙트로그램 시각화
 - 분석 worker의 CPU 멀티스레드/멀티프로세스 및 GPU/멀티 GPU
 - BoundedTaskQueue를 실제 디코드/지문/비교 단계 사이에 연결하는 producer-consumer 파이프라인
@@ -790,3 +791,11 @@ CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨�
 - 두 지문을 각각 A/B pane에 그리고, 시간축은 비교 결과의 alignment offset을 사용해 B를 A 기준으로 보정한다. Y축은 landmark hash의 anchor frequency group이며, 점은 시간 프레임과 anchor group을 나타낸다.
 - 그래프는 실제 waveform이나 spectrogram이 아니다. 수치 지문에 포함된 spectral landmark의 시간/주파수 분포를 보여주는 시각화다. 실제 음향 스펙트럼 이미지 비교 기능은 만들지 않는다.
 - CI는 synthetic landmark 배열을 렌더링하고 결과 선택 시 캐시 지문이 plot에 로드되는지 확인한다. 실사용 녹음의 가독성/해석성은 Windows UI에서 검토해야 한다.
+
+
+## 25. 사용자 검토 라벨
+
+- 각 비교 결과에는 `unreviewed`, `same_recording`, `different_recording`, `hold` 중 하나의 사람 검토 상태를 저장한다.
+- Results 행을 선택하고 사용자 검토 영역의 버튼을 누르면 SQLite `comparison_results`의 review_status/reviewed_at/review_note에 저장된다. 검토 상태 변경은 fingerprint score나 coverage를 수정하지 않는다.
+- 검토 라벨은 점수 threshold나 알고리즘 결과를 자동으로 바꾸지 않는다. 사용자가 실제 청취한 뒤 확인한 결과를 기록하는 데이터셋 라벨로 활용할 수 있다.
+- `unreviewed`로 초기화하면 reviewed_at/review_note를 비우고 상태를 원복한다. 기존 DB는 schema migration으로 기본 `unreviewed` 값을 받는다.

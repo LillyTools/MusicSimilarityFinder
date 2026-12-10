@@ -121,13 +121,14 @@ class ComparisonResultsModel(QAbstractTableModel):
             tr("coverage", self.language),
             tr("matched_landmarks", self.language),
             tr("time_offset", self.language),
+            tr("review_status", self.language),
         )
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else 6
+        return 0 if parent.isValid() else 7
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):
@@ -149,6 +150,8 @@ class ComparisonResultsModel(QAbstractTableModel):
                 return f"{int(row.get('matched_landmarks', 0)):,}"
             if column == 5:
                 return f"{float(row.get('alignment_offset_seconds', 0.0)):+.3f} s"
+            if column == 6:
+                return tr("review_" + str(row.get("review_status", "unreviewed")), self.language)
         if role == Qt.ItemDataRole.ToolTipRole and column in (0, 1):
             path_key = "path_low" if column == 0 else "path_high"
             return str(row.get(path_key, ""))
@@ -174,11 +177,11 @@ class ComparisonResultsModel(QAbstractTableModel):
         if self.language == language:
             return
         self.language = language
-        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 5)
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 6)
         if self._rows:
             self.dataChanged.emit(
                 self.index(0, 0),
-                self.index(len(self._rows) - 1, 5),
+                self.index(len(self._rows) - 1, 6),
                 [Qt.ItemDataRole.DisplayRole],
             )
 
@@ -194,3 +197,23 @@ class ComparisonResultsModel(QAbstractTableModel):
 
     def rows(self) -> list[dict[str, Any]]:
         return list(self._rows)
+
+
+    def update_review_status(
+        self,
+        comparison_id: int,
+        review_status: str,
+        reviewed_at: str | None = None,
+    ) -> bool:
+        """Update one visible row after the review label is committed to SQLite."""
+        for row_index, row in enumerate(self._rows):
+            if int(row.get("comparison_id", -1)) == int(comparison_id):
+                row["review_status"] = str(review_status)
+                row["reviewed_at"] = reviewed_at
+                self.dataChanged.emit(
+                    self.index(row_index, 6),
+                    self.index(row_index, 6),
+                    [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole],
+                )
+                return True
+        return False

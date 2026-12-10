@@ -167,6 +167,61 @@ class AudioIndexStoreTests(unittest.TestCase):
                 {ids[1], ids[2]},
             )
 
+    def test_manual_review_status_is_persistent_and_does_not_change_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "one.wav"), "duration_seconds": 25.0},
+                {"path": str(root / "two.wav"), "duration_seconds": 25.2},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            store.enqueue_duration_candidates(ids, options)
+            job = list(store.iter_pending_comparison_jobs(
+                ids, candidate_version=store.comparison_version(options)
+            ))[0]
+            store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="review-test",
+                similarity_score=0.82,
+                coverage_low=0.9,
+                coverage_high=0.88,
+                matched_landmarks=200,
+                alignment_offset_seconds=0.25,
+            )
+            self.assertEqual(store.count_comparison_reviews(), 0)
+            self.assertTrue(store.set_comparison_review_status(
+                job["comparison_id"], "same_recording", note="human verified"
+            ))
+            result = store.list_comparison_results()[0]
+            self.assertEqual(result["review_status"], "same_recording")
+            self.assertEqual(result["review_note"], "human verified")
+            self.assertIsNotNone(result["reviewed_at"])
+            self.assertAlmostEqual(result["similarity_score"], 0.82)
+            self.assertEqual(store.count_comparison_reviews("same_recording"), 1)
+
+            store.set_comparison_review_status(job["comparison_id"], "unreviewed")
+            reset = store.list_comparison_results()[0]
+            self.assertEqual(reset["review_status"], "unreviewed")
+            self.assertIsNone(reset["reviewed_at"])
+            self.assertIsNone(reset["review_note"])
+
+    def test_invalid_review_status_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = AudioIndexStore(Path(directory) / "index.sqlite3")
+            with self.assertRaises(ValueError):
+                store.set_comparison_review_status(1, "duplicate")
+
     def test_fingerprint_cache_is_revision_and_algorithm_versioned(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
