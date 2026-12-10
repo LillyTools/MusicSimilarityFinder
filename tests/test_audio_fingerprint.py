@@ -59,7 +59,12 @@ def _musical_test_signal(seed: int = 73, seconds: float = 18.0) -> np.ndarray:
     return output
 
 
-def _extract(samples: np.ndarray, block_seconds: float = 2.0, budget=None) -> AudioFingerprint:
+def _extract(
+    samples: np.ndarray,
+    block_seconds: float = 2.0,
+    budget=None,
+    metrics: dict[str, float | int] | None = None,
+) -> AudioFingerprint:
     block_samples = max(1, int(block_seconds * SAMPLE_RATE))
 
     def blocks():
@@ -80,6 +85,7 @@ def _extract(samples: np.ndarray, block_seconds: float = 2.0, budget=None) -> Au
         sample_rate=SAMPLE_RATE,
         hop_size=HOP_SIZE,
         memory_budget=budget,
+        metrics=metrics,
     )
 
 
@@ -175,6 +181,30 @@ class AudioFingerprintTests(unittest.TestCase):
         np.testing.assert_array_equal(large_blocks.landmarks, small_blocks.landmarks)
         self.assertEqual(large_blocks.frame_count, small_blocks.frame_count)
 
+
+    def test_stage_metrics_report_counts_and_processing_times(self):
+        samples = _musical_test_signal(seconds=3.0)
+        metrics = {}
+        fingerprint = _extract(samples, block_seconds=0.75, metrics=metrics)
+
+        self.assertEqual(metrics["input_samples"], samples.size)
+        self.assertEqual(metrics["fft_frames"], fingerprint.frame_count)
+        self.assertEqual(metrics["peak_frames"], fingerprint.frame_count)
+        self.assertEqual(metrics["final_landmarks"], fingerprint.landmark_count)
+        self.assertGreater(metrics["fft_calls"], 0)
+        self.assertGreater(metrics["input_blocks"], 1)
+        for key in (
+            "setup_seconds",
+            "input_wait_seconds",
+            "buffer_prepare_seconds",
+            "batch_prepare_seconds",
+            "fft_seconds",
+            "peak_extraction_seconds",
+            "landmark_build_seconds",
+            "finalize_seconds",
+            "extract_wall_seconds",
+        ):
+            self.assertGreaterEqual(metrics[key], 0.0)
 
     def test_landmarks_are_independent_of_gpu_fft_batch_size(self):
         from unittest.mock import patch
