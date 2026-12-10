@@ -6,6 +6,7 @@ account for decoded frames and returned blocks while a consumer is using them.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from pathlib import Path
 from threading import Event
 from typing import Iterator
@@ -13,6 +14,8 @@ from typing import Iterator
 import numpy as np
 
 from .memory_budget import MemoryBudget, MemoryReservation
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -138,10 +141,41 @@ def iter_audio_blocks(
         resampler = av.AudioResampler(
             format="fltp", layout="mono", rate=sample_rate
         )
-        for decoded_frame in container.decode(audio_stream):
-            for resampled_frame in (resampler.resample(decoded_frame) or []):
-                yield from convert_frame(resampled_frame)
+        invalid_packets = 0
+        decoded_frame_count = 0
+        # Decode packets individually so one damaged MP3/AAC packet does not
+        # abort the entire file. Subsequent packets may still be recoverable.
+        for packet in container.demux(audio_stream):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            try:
+                decoded_frames = packet.decode()
+            except av.error.InvalidDataError as exc:
+                invalid_packets += 1
+                logger.warning(
+                    "Skipping invalid audio packet %d in %s: %s",
+                    invalid_packets,
+                    path,
+                    exc,
+                )
+                continue
+
+            for decoded_frame in decoded_frames:
+                decoded_frame_count += 1
+                for resampled_frame in (resampler.resample(decoded_frame) or []):
+                    yield from convert_frame(resampled_frame)
 
         # Flush delayed samples retained by the resampler.
         for resampled_frame in (resampler.resample(None) or []):
             yield from convert_frame(resampled_frame)
+
+        if invalid_packets:
+            logger.warning(
+                "Audio decoding completed with %d skipped invalid packet(s): %s",
+                invalid_packets,
+                path,
+            )
+            if decoded_frame_count == 0:
+                raise RuntimeError(
+                    f"No audio frames could be decoded; {invalid_packets} invalid packet(s): {path}"
+                )

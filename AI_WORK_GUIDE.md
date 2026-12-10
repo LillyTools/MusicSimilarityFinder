@@ -1079,3 +1079,12 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Actual deletion deduplicates paths across marked pairs and calls send2trash; never use Path.unlink for the application action. After successful moves (or paths already missing), delete corresponding audio_files rows via AudioIndexStore.delete_audio_files_by_paths. Foreign-key cascade removes associated jobs/results and fingerprints, including other comparisons involving those files. Update the in-memory file and result models plus _scanned_file_ids.
 - Refuse actual file deletion while scanning, candidate scheduling, or fingerprint analysis is active. Confirm the unique file count before calling send2trash. Report per-file failures and clean index rows only for files successfully moved or already absent.
 - README.md is the end-user manual. Keep implementation architecture, module contracts, and test details in this AI guide.
+
+
+## 32. Recoverable invalid audio packets
+
+- Decode PyAV packets individually with `container.demux(audio_stream)` and `packet.decode()` rather than using `container.decode()`, so an `av.error.InvalidDataError` from one damaged packet does not terminate decoding of all later packets.
+- Catch only `av.error.InvalidDataError`; propagate unrelated decoder, I/O, cancellation, and resampler failures.
+- Log each skipped packet and a per-file summary. Continue decoding later packets. If invalid packets occurred and no valid decoded frame was produced, fail the file rather than saving an empty fingerprint.
+- A skipped packet means that audio interval is absent from the fingerprint stream. Similarity/coverage can therefore be less reliable for damaged files. Do not label the score as fully trustworthy; surface the warning in logs and recommend replacing/re-encoding the source.
+- Keep a regression test with a fake demuxer where one packet raises InvalidDataError and a later packet still yields audio.

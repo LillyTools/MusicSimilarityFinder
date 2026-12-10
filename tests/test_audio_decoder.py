@@ -66,6 +66,59 @@ class AudioDecoderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "update.bat"):
                 next(iter_audio_blocks("not-opened.wav"))
 
+
+    def test_skips_invalid_packet_and_continues_decoding(self):
+        class InvalidDataError(Exception):
+            pass
+
+        class FakeFrame:
+            samples = 4
+            layout = type("Layout", (), {"nb_channels": 1})()
+
+            def to_ndarray(self):
+                return np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)
+
+        frame = FakeFrame()
+
+        class BadPacket:
+            def decode(self):
+                raise InvalidDataError("damaged frame")
+
+        class GoodPacket:
+            def decode(self):
+                return [frame]
+
+        class FakeContainer:
+            streams = [type("Stream", (), {"type": "audio"})()]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def demux(self, stream):
+                return [BadPacket(), GoodPacket()]
+
+        class FakeResampler:
+            def __init__(self, **kwargs):
+                pass
+
+            def resample(self, value):
+                return [value] if value is not None else []
+
+        fake_av = type("FakeAV", (), {
+            "open": staticmethod(lambda *args, **kwargs: FakeContainer()),
+            "AudioResampler": FakeResampler,
+            "error": type("Errors", (), {"InvalidDataError": InvalidDataError}),
+        })
+
+        with patch.dict("sys.modules", {"av": fake_av}):
+            blocks = list(iter_audio_blocks("damaged.mp3", sample_rate=4, block_seconds=1))
+
+        self.assertEqual(len(blocks), 1)
+        np.testing.assert_allclose(blocks[0].samples, [0.1, 0.2, 0.3, 0.4])
+
     def test_rejects_invalid_block_size(self):
         with self.assertRaises(ValueError):
             list(iter_audio_blocks("missing.wav", block_seconds=0))
