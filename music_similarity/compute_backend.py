@@ -351,9 +351,14 @@ class CudaFftBackend:
 
 
 class OpenClFftBackend:
-    """Compute batched real FFTs on AMD/NVIDIA GPUs through PyOpenCL + VkFFT."""
+    """Compute batched real FFTs with independent OpenCL command queues."""
 
-    def __init__(self, device: str, max_memory_mb: int = 0) -> None:
+    def __init__(
+        self,
+        device: str,
+        max_memory_mb: int = 0,
+        queue_count: int = 1,
+    ) -> None:
         try:
             import pyopencl as cl
             import pyopencl.array as cl_array
@@ -365,15 +370,16 @@ class OpenClFftBackend:
         self.cl_array = cl_array
         self.rfftn = rfftn
         self.device_id = str(device)
-        self._execution_lock = Lock()
-        self._performance_calls = 0
-        self._performance_frames = 0
-        self._performance_seconds = 0.0
-        self._performance_attempts = 0
-        self._performance_failures = 0
-        self._performance_attempted_frames = 0
-        self._performance_lock_wait_seconds = 0.0
+        try:
+            requested_queues = int(queue_count)
+        except (TypeError, ValueError):
+            requested_queues = 1
+        self.queue_count = min(4, max(1, requested_queues))
+        self._stats_lock = Lock()
+        self._assignment_lock = Lock()
+        self._next_lane = 0
         self._last_call = local()
+        self._lanes: list[dict[str, Any]] = []
         try:
             parts = self.device_id.split(":")
             if len(parts) != 3 or parts[0] != "opencl":
@@ -384,8 +390,28 @@ class OpenClFftBackend:
             self.device = devices[device_index]
             if not bool(getattr(self.device, "available", True)):
                 raise RuntimeError("The OpenCL device is not available.")
+
+            # One context can own multiple command queues. Separate queues
+            # allow independent VkFFT submissions without duplicating contexts.
             self.context = cl.Context(devices=[self.device])
-            self.queue = cl.CommandQueue(self.context)
+            for _queue_index in range(self.queue_count):
+                queue = cl.CommandQueue(self.context)
+                self._lanes.append({
+                    "queue": queue,
+                    "lock": Lock(),
+                    "stats": {
+                        "calls": 0,
+                        "frames": 0,
+                        "service_seconds": 0.0,
+                        "attempts": 0,
+                        "failures": 0,
+                        "attempted_frames": 0,
+                        "lock_wait_seconds": 0.0,
+                    },
+                })
+            # Backward-compatible aliases for diagnostics and older callers.
+            self.queue = self._lanes[0]["queue"]
+            self._execution_lock = self._lanes[0]["lock"]
             self.device_name = str(self.device.name)
             self.compute_units = int(getattr(self.device, "max_compute_units", 0) or 0)
             self.max_memory_mb = max(0, int(max_memory_mb))
@@ -400,71 +426,102 @@ class OpenClFftBackend:
                 f"Could not initialize OpenCL GPU {self.device_id}: {exc}"
             ) from exc
 
+    @property
+    def queues(self) -> tuple[Any, ...]:
+        """Return the independent command queues owned by this backend."""
+        return tuple(lane["queue"] for lane in self._lanes)
+
+    def _lane_for_current_thread(self) -> tuple[int, dict[str, Any]]:
+        """Assign each calling worker thread a stable queue lane."""
+        lane_index = getattr(self._last_call, "lane_index", None)
+        if lane_index is None:
+            with self._assignment_lock:
+                lane_index = self._next_lane
+                self._next_lane = (self._next_lane + 1) % self.queue_count
+            self._last_call.lane_index = lane_index
+        return lane_index, self._lanes[int(lane_index)]
+
     def performance_stats(self) -> dict[str, float | int]:
-        """Return synchronized wall-time counters for this backend's FFT path."""
-        with self._execution_lock:
-            return {
-                "calls": self._performance_calls,
-                "frames": self._performance_frames,
-                "seconds": self._performance_seconds,
-                "service_seconds": self._performance_seconds,
-                "attempts": self._performance_attempts,
-                "failures": self._performance_failures,
-                "attempted_frames": self._performance_attempted_frames,
-                "lock_wait_seconds": self._performance_lock_wait_seconds,
-            }
+        """Return aggregate counters across all independent OpenCL queues."""
+        keys = (
+            "calls",
+            "frames",
+            "service_seconds",
+            "attempts",
+            "failures",
+            "attempted_frames",
+            "lock_wait_seconds",
+        )
+        with self._stats_lock:
+            totals: dict[str, float | int] = {key: 0 for key in keys}
+            for lane in self._lanes:
+                for key in keys:
+                    totals[key] += lane["stats"][key]
+        totals["seconds"] = totals["service_seconds"]
+        return totals
+
+    def queue_stats(self) -> list[dict[str, float | int]]:
+        """Return per-queue activity for performance comparisons."""
+        with self._stats_lock:
+            return [
+                {"queue_index": index, **lane["stats"]}
+                for index, lane in enumerate(self._lanes)
+            ]
 
     def last_call_stats(self) -> dict[str, float | int | bool]:
-        """Return this thread's most recent FFT call timing, without cross-thread races."""
+        """Return this thread's most recent FFT timing and queue assignment."""
         return dict(getattr(self._last_call, "value", {}))
 
     def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
-        # PyOpenCL command queues and VkFFT plans are shared by file threads.
-        # Keep host/device transfers and execution ordered on this one queue.
+        lane_index, lane = self._lane_for_current_thread()
+        queue = lane["queue"]
         attempted_frames = int(getattr(frame_batch, "shape", (0,))[0] or 0)
         wait_started = perf_counter()
-        self._execution_lock.acquire()
+        lane["lock"].acquire()
         lock_wait_seconds = perf_counter() - wait_started
         service_started = perf_counter()
         succeeded = False
+        frames = None
         try:
             frames = np.ascontiguousarray(
                 np.asarray(frame_batch, dtype=np.float32)
                 * np.asarray(window, dtype=np.float32)[None, :],
                 dtype=np.float32,
             )
-            device_frames = self.cl_array.to_device(self.queue, frames)
+            device_frames = self.cl_array.to_device(queue, frames)
             transformed = self.rfftn(
                 device_frames,
                 ndim=1,
                 norm=1,
-                cl_queue=self.queue,
+                cl_queue=queue,
             )
-            self.queue.finish()
-            spectrum = transformed.get(queue=self.queue)
+            queue.finish()
+            spectrum = transformed.get(queue=queue)
             output = np.abs(spectrum).astype(np.float32, copy=False)
-            self._performance_calls += 1
-            self._performance_frames += int(frames.shape[0])
             succeeded = True
             return output
         except Exception as exc:
             raise ComputeBackendError(
-                f"OpenCL FFT failed on {self.device_id}: {exc}"
+                f"OpenCL FFT failed on {self.device_id} (queue {lane_index}): {exc}"
             ) from exc
         finally:
-            # Service time includes host/device copies, VkFFT queue execution and
-            # readback; lock contention is measured independently.
             service_seconds = perf_counter() - service_started
-            self._performance_attempts += 1
-            self._performance_attempted_frames += attempted_frames
-            self._performance_lock_wait_seconds += lock_wait_seconds
-            self._performance_seconds += service_seconds
-            if not succeeded:
-                self._performance_failures += 1
+            with self._stats_lock:
+                stats = lane["stats"]
+                stats["attempts"] += 1
+                stats["attempted_frames"] += attempted_frames
+                stats["lock_wait_seconds"] += lock_wait_seconds
+                stats["service_seconds"] += service_seconds
+                if succeeded:
+                    stats["calls"] += 1
+                    stats["frames"] += int(frames.shape[0]) if frames is not None else 0
+                else:
+                    stats["failures"] += 1
             self._last_call.value = {
+                "queue_index": lane_index,
                 "lock_wait_seconds": lock_wait_seconds,
                 "service_seconds": service_seconds,
                 "attempted_frames": attempted_frames,
                 "success": succeeded,
             }
-            self._execution_lock.release()
+            lane["lock"].release()
