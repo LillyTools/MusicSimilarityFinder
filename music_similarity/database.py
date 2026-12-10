@@ -171,7 +171,11 @@ class AudioIndexStore:
         return duration if math.isfinite(duration) and duration >= 0 else None
 
     def upsert_audio_files(
-        self, rows: Sequence[Mapping[str, Any]]
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        recompute_when_size_changes: bool = True,
+        recompute_when_mtime_changes: bool = True,
     ) -> list[dict[str, Any]]:
         """Persist a scan batch and return rows enriched with stable file IDs."""
         if not rows:
@@ -200,9 +204,16 @@ class AudioIndexStore:
                     channels = self._optional_int(row.get("channels"))
 
                     previous = connection.execute(
-                        "SELECT file_id, file_revision FROM audio_files WHERE canonical_path = ?",
+                        "SELECT file_id, file_revision, size_bytes, mtime_ns FROM audio_files WHERE canonical_path = ?",
                         (canonical,),
                     ).fetchone()
+                    stored_size = size_bytes
+                    stored_mtime_ns = mtime_ns
+                    if previous is not None:
+                        if not recompute_when_size_changes:
+                            stored_size = int(previous["size_bytes"])
+                        if not recompute_when_mtime_changes:
+                            stored_mtime_ns = int(previous["mtime_ns"])
                     connection.execute(
                         """
                         INSERT INTO audio_files (
@@ -233,7 +244,7 @@ class AudioIndexStore:
                         """,
                         (
                             canonical, path, name, folder, extension,
-                            size_bytes, mtime_ns, duration, sample_rate, channels,
+                            stored_size, stored_mtime_ns, duration, sample_rate, channels,
                         ),
                     )
                     found = connection.execute(
@@ -671,7 +682,12 @@ class AudioIndexStore:
         finally:
             connection.close()
 
-    def list_comparison_results(self, limit: int = 2000) -> list[dict[str, Any]]:
+    def list_comparison_results(
+        self,
+        limit: int = 2000,
+        *,
+        fingerprint_version: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return recent high-overlap rows for the virtualized Results table."""
         maximum = min(10000, max(1, int(limit)))
         connection = self._connect()
@@ -688,11 +704,12 @@ class AudioIndexStore:
                 FROM comparison_results r
                 JOIN audio_files low ON low.file_id = r.file_id_low
                 JOIN audio_files high ON high.file_id = r.file_id_high
+                WHERE (? IS NULL OR r.fingerprint_version = ?)
                 ORDER BY r.similarity_score DESC, r.matched_landmarks DESC,
                     r.created_at DESC
                 LIMIT ?
                 """,
-                (maximum,),
+                (fingerprint_version, fingerprint_version, maximum),
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
