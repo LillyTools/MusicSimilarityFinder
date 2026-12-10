@@ -658,6 +658,7 @@ py -3.12 -m venv .venv
 - PyAV 스트리밍 디코딩과 자동/직접 RAM 예약
 - 실험용 spectral-landmark fingerprint 추출 및 revision/version별 지문 캐시
 - 후보 쌍 지문 비교, experimental similarity/coverage/offset 결과 저장 및 결과 표 표시
+- 결과 행별 파일 A/B 순차 재생, 일시정지/재개/정지 및 재생 위치 탐색
 - 파일 크기/수정 시간 캐시 재검사 옵션의 독립적 적용
 
 ### 아직 구현되지 않은 기능
@@ -669,7 +670,7 @@ py -3.12 -m venv .venv
 - 동일 녹음의 재인코딩, 샘플레이트 변환, 음량 차이, 무음 추가/삭제를 포함한 양성 데이터셋과 다른 녹음/커버/리믹스 음성 데이터셋을 통한 정확도 검증
 - 부분 구간만 일치하는 다른 녹음을 배제하기 위한 보수적인 전체 녹음 coverage 규칙 및 threshold 보정
 - 검증된 기준에 따른 자동 그룹 생성, 그룹별 검토/확인/보류 상태
-- A/B 오디오 재생, 파형/스펙트로그램/랜드마크 시각화
+- 파형/스펙트로그램/랜드마크 시각화
 - 분석 worker의 CPU 멀티스레드/멀티프로세스 및 GPU/멀티 GPU
 - BoundedTaskQueue를 실제 디코드/지문/비교 단계 사이에 연결하는 producer-consumer 파이프라인
 
@@ -731,7 +732,7 @@ MusicSimilarityFinder/
 - BoundedTaskQueue는 독립 모듈과 테스트로 존재하지만 실제 decode/fingerprint/compare 단계 사이에는 아직 연결되지 않았다.
 - CPU/I/O 작업자 수 제어, 멀티스레드/멀티프로세스 분석, GPU 및 멀티 GPU.
 - 실제 음원 labelled corpus 기반 정밀도/재현율 검증과 보수적인 전체 녹음 coverage threshold.
-- 자동 유사본 그룹 생성, 검토/확인/보류 기능, A/B 재생, 파형/스펙트로그램/랜드마크 시각화.
+- 자동 유사본 그룹 생성, 검토/확인/보류 기능, 파형/스펙트로그램/랜드마크 시각화.
 - CI는 생성 WAV fixture와 synthetic signal로 검증한다. 실제 MP3/FLAC 재인코딩 및 모든 코덱/손상 파일 호환성을 보증하지 않는다.
 
 랜드마크 점수와 coverage는 실험용 screening 지표이며 동일 녹음 확정값이 아니다. 실데이터 오탐 검증 전 자동 그룹화나 파일 변경/삭제 동작을 구현하지 않는다。
@@ -756,7 +757,7 @@ MusicSimilarityFinder/
 - 필터 설정이나 지문 알고리즘 버전이 바뀌면 예약 버전이 달라진다. 후보 생성과 지문 비교는 별도 QThread에서 수행하며 일시정지/재개/중지를 지원한다.
 - audio_fingerprints는 file_id/revision/algorithm_version별 랜드마크 payload를 zlib 압축 저장한다. comparison_results는 실험 점수, 양방향 coverage, 매칭 랜드마크 수, 시간 정렬 오프셋을 저장하며 결과 탭은 현재 지문 버전의 결과를 표시한다.
 - 크기/수정 시간 캐시 재검사 설정은 서로 독립적이다. 비활성화된 조건의 이전 기준값은 보존해 이후 옵션을 다시 켰을 때 변경을 감지할 수 있다. 같은 크기/mtime을 유지한 채 내용만 바뀐 파일은 감지하지 못한다.
-- 후보 예약과 실험 점수는 동일 녹음 확정 판정이나 유사본 그룹이 아니다. 실제 음원 데이터셋 검증, full-recording coverage 기준, 그룹 생성 및 A/B 재생은 다음 단계다.
+- 후보 예약과 실험 점수는 동일 녹음 확정 판정이나 유사본 그룹이 아니다. 실제 음원 데이터셋 검증, full-recording coverage 기준, 그룹 생성/검토 UI는 다음 단계다. A/B 순차 재생은 결과 탭에 구현되어 있다.
 
 
 ## 22. 실험용 spectral-landmark 지문 및 결과 파이프라인
@@ -768,3 +769,11 @@ MusicSimilarityFinder/
 - 지문은 file_id/revision/algorithm version별로 SQLite에 압축 저장한다. 비교 결과는 점수, coverage A/B, matched landmark count, alignment offset을 저장하고 오디오 결과 탭에 표시한다.
 - CI synthetic tests는 gain, 앞뒤 silence, 반전된 음표 순서, silence 입력, serialization, RAM lease 반환 및 decoder block boundary 불변성을 확인한다. 실제 MP3/FLAC 재인코딩 정확도나 오탐률을 증명하지 않는다.
 - 실데이터 labelled corpus로 precision/recall과 전체 녹음 coverage threshold를 검증하기 전까지 자동 그룹화나 자동 삭제에 사용하지 않는다.
+
+
+## 23. A/B 오디오 청취 검토
+
+- 오디오 결과 표에서 한 행을 선택하면 해당 쌍의 파일 A/B 이름과 경로를 확인한다. A 재생/B 재생 버튼은 하나의 플레이어를 공유하므로 동시 재생이 아니라 순차 청취 및 전환 방식이다.
+- Qt Multimedia의 QMediaPlayer/QAudioOutput을 사용한다. Qt Multimedia는 PySide6-Addons에 포함되므로 requirements에 PySide6-Addons를 추가했다. API 문서: https://doc.qt.io/qtforpython-6/PySide6/QtMultimedia/QMediaPlayer.html
+- 플레이어는 재생 버튼을 처음 누를 때 생성한다. 일시정지/재개, 정지, 재생 위치 탐색을 제공한다. 파일이 없거나 Qt backend가 열지 못하면 상태 표시줄과 분석 로그에 오류를 남긴다.
+- backend/codec 지원은 OS와 배포 패키지에 따라 다를 수 있다. CI는 컨트롤/선택 상태를 검사하지만 실제 장치의 음성 출력 및 모든 코덱 호환성은 Windows에서 별도 확인해야 한다.

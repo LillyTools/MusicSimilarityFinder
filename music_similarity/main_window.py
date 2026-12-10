@@ -1004,16 +1004,17 @@ class MainWindow(QMainWindow):
             return
         try:
             from PySide6.QtMultimedia import QMediaPlayer
-            is_paused = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+            state = self.media_player.playbackState()
+            is_paused = state == QMediaPlayer.PlaybackState.PausedState
+            can_pause = state != QMediaPlayer.PlaybackState.StoppedState
         except Exception:
             is_paused = False
+            can_pause = False
         self.play_pause_button.setText(
             tr("play_resume", self.language) if is_paused
             else tr("play_pause", self.language)
         )
-        self.play_pause_button.setEnabled(
-            self.media_player.playbackState() != self.media_player.PlaybackState.StoppedState
-        )
+        self.play_pause_button.setEnabled(can_pause)
 
     def _on_fingerprint_progress(self, stage: str, processed: int, total: int) -> None:
         key = "fingerprint_progress" if stage == "fingerprint" else "comparison_progress"

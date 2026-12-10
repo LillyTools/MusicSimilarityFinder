@@ -982,8 +982,8 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다.
 3. 랜드마크 알고리즘의 false positive/negative, precision/recall, 처리 시간, 지문 크기를 측정하고 full-recording coverage 기준을 보수적으로 정한다. 검증 전 자동 그룹화를 금지한다.
 4. BoundedTaskQueue를 decode/fingerprint/compare 단계 사이에 연결하고 producer-consumer back-pressure, 취소, 오류 복구를 통합한다.
-5. 검증된 기준에 따른 그룹/검토 UI, A/B 재생, 파형/스펙트로그램/랜드마크 시각화를 구현한다.
-6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.NaN
+5. 검증된 기준에 따른 그룹/검토 UI, 파형/스펙트로그램/랜드마크 시각화를 구현한다. A/B 순차 재생은 Results 테이블에 연결되어 있다.
+6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.
 
 ## 22. Experimental spectral-landmark fingerprint pipeline
 
@@ -994,3 +994,12 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Fingerprints are zlib-compressed in SQLite and keyed by (file_id, file_revision, algorithm_version). Comparison results store algorithm version, score, both coverage values, matched landmark count, and alignment offset.
 - Synthetic tests cover gain, leading/trailing silence, reversed note order, silence, serialization, memory lease release, and decoder block-boundary invariance. They do not establish codec re-encode accuracy or real-world false-positive rates.
 - Do not generate automatic duplicate groups or delete files from these scores until a labelled real-world corpus establishes thresholds, precision/recall, and full-recording coverage requirements.
+
+
+## 23. A/B playback review behavior
+
+- The Audio Results tab uses one lazily created Qt Multimedia QMediaPlayer with QAudioOutput. PySide6-Addons is an explicit dependency because Qt Multimedia is an add-on module.
+- Selecting a results row loads its A/B names and paths. Play A and Play B switch the shared player between sources; this is sequential A/B review, not synchronized dual playback.
+- Pause/Resume, Stop, millisecond position seeking, current/duration display, and playback errors are connected to the UI.
+- The player is imported and created only after a user requests playback, so scanning and fingerprint analysis do not initialize an output backend unnecessarily.
+- CI checks result selection and playback controls without requiring audio output. Real device playback and codec coverage still require Windows/manual verification; report backend errors rather than claiming universal format support.

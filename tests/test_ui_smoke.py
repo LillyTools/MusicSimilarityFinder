@@ -92,6 +92,26 @@ class UiSmokeTests(unittest.TestCase):
             window.close()
             self.app.processEvents()
 
+    def test_playing_missing_audio_path_does_not_initialize_media_backend(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window = MainWindow(settings, Path(temp_dir) / "settings.json")
+            window.show()
+            window.results_model.set_rows([{
+                "name_low": "Missing.wav",
+                "path_low": str(Path(temp_dir) / "missing.wav"),
+                "name_high": "Other.wav",
+                "path_high": str(Path(temp_dir) / "other.wav"),
+            }])
+            window.results_view.setCurrentIndex(window.results_model.index(0, 0))
+            self.app.processEvents()
+            window._play_result_side("A")
+            self.assertIsNone(window.media_player)
+            self.assertIn("not found", window.statusBar().currentMessage().lower())
+            window.close()
+            self.app.processEvents()
+
     def test_scan_switches_to_folder_tab_and_populates_audio_list(self):
         settings = copy.deepcopy(DEFAULT_SETTINGS)
         settings["ui"]["language"] = "en"
