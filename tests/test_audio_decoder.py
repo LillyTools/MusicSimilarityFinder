@@ -61,6 +61,71 @@ class AudioDecoderTests(unittest.TestCase):
                     self.assertGreater(block.samples.nbytes, 0)
             self.assertEqual(budget.reserved_bytes, 0)
 
+    def test_accumulates_small_decoder_frames_to_requested_block_size(self):
+        class FakeFrame:
+            layout = type("Layout", (), {"nb_channels": 1})()
+
+            def __init__(self, values):
+                self.values = np.asarray(values, dtype=np.float32)
+                self.samples = int(self.values.size)
+
+            def to_ndarray(self):
+                return self.values
+
+        frames = [
+            FakeFrame([0.1, 0.2]),
+            FakeFrame([0.3, 0.4]),
+            FakeFrame([0.5, 0.6]),
+            FakeFrame([0.7, 0.8]),
+            FakeFrame([0.9, 1.0]),
+        ]
+
+        class Packet:
+            def decode(self):
+                return frames
+
+        class FakeContainer:
+            streams = [type("Stream", (), {"type": "audio"})()]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def demux(self, stream):
+                return [Packet()]
+
+        class FakeResampler:
+            def __init__(self, **kwargs):
+                pass
+
+            def resample(self, value):
+                return [value] if value is not None else []
+
+        fake_av = type("FakeAV", (), {
+            "open": staticmethod(lambda *args, **kwargs: FakeContainer()),
+            "AudioResampler": FakeResampler,
+            "error": type("Errors", (), {"InvalidDataError": type("InvalidDataError", (Exception,), {})}),
+        })
+
+        with patch.dict("sys.modules", {"av": fake_av}):
+            blocks = list(iter_audio_blocks(
+                "small-frames.wav", sample_rate=4, block_seconds=1
+            ))
+
+        self.assertEqual([block.samples.size for block in blocks], [4, 4, 2])
+        np.testing.assert_allclose(
+            np.concatenate([block.samples for block in blocks]),
+            np.arange(0.1, 1.1, 0.1, dtype=np.float32),
+            atol=1e-6,
+        )
+        self.assertEqual([block.index for block in blocks], [0, 1, 2])
+        self.assertEqual(
+            [block.start_seconds for block in blocks],
+            [0.0, 1.0, 2.0],
+        )
+
     def test_missing_pyav_gives_an_actionable_install_hint(self):
         with patch.dict("sys.modules", {"av": None}):
             with self.assertRaisesRegex(RuntimeError, "update.bat"):
