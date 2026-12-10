@@ -244,7 +244,7 @@ class SettingsDialog(QDialog):
         self.compute_mode.currentIndexChanged.connect(
             lambda _index: self.compute_device.setEnabled(self.compute_mode.currentData() in ("cuda", "opencl"))
         )
-        self.compute_device.setEnabled(self.compute_mode.currentData() == "cuda")
+        self.compute_device.setEnabled(self.compute_mode.currentData() in ("cuda", "opencl"))
         performance_layout.addWidget(compute_status)
 
         performance_note = QLabel(tr("performance_current_status", language))
