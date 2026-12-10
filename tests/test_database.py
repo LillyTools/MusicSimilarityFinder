@@ -364,6 +364,61 @@ class AudioIndexStoreTests(unittest.TestCase):
                 ids, wider_filter, fingerprint_version="comparison-test-v2"
             )[0], 1)
 
+    def test_cached_pair_retires_pending_reservation_from_an_older_filter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "a.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "b.wav"), "duration_seconds": 20.5},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            old_filter = {
+                "use_percent": False, "use_seconds": True,
+                "max_seconds": 1.0, "combine": "AND",
+            }
+            new_filter = dict(old_filter, max_seconds=2.0)
+
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, old_filter, fingerprint_version="pair-cache-v1"
+            )[0], 1)
+            old_version = store.comparison_version(old_filter, "pair-cache-v1")
+            old_pending = next(store.iter_pending_comparison_jobs(
+                ids, candidate_version=old_version
+            ))
+
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, new_filter, fingerprint_version="pair-cache-v1"
+            )[0], 1)
+            new_version = store.comparison_version(new_filter, "pair-cache-v1")
+            new_pending = next(store.iter_pending_comparison_jobs(
+                ids, candidate_version=new_version
+            ))
+            store.save_comparison_result(
+                comparison_id=new_pending["comparison_id"],
+                file_id_low=new_pending["file_id_low"],
+                file_id_high=new_pending["file_id_high"],
+                file_revision_low=new_pending["file_revision_low"],
+                file_revision_high=new_pending["file_revision_high"],
+                fingerprint_version="pair-cache-v1",
+                similarity_score=0.8,
+                coverage_low=0.9,
+                coverage_high=0.85,
+                matched_landmarks=100,
+                alignment_offset_seconds=0.0,
+            )
+
+            # Reapplying the old filter must not leave its stale pending job
+            # available for a second comparison.
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, old_filter, fingerprint_version="pair-cache-v1"
+            )[0], 0)
+            self.assertEqual(store.count_comparison_jobs("pending"), 0)
+            self.assertEqual(list(store.iter_pending_comparison_jobs(
+                ids, candidate_version=old_version
+            )), [])
+            self.assertEqual(store.count_comparison_jobs("cancelled"), 1)
+
     def test_completed_comparison_results_are_backfilled_into_cache(self):
         import sqlite3
 
