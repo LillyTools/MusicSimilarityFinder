@@ -1098,7 +1098,7 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - With one effective worker, run the same file task in a single ThreadPoolExecutor thread to avoid process startup overhead.
 - Submit no more than one pending file per worker. The parent analysis thread consumes completed fingerprints and performs all SQLite writes serially; child processes must never receive or share the parent's SQLite connection.
 - Cancellation sets both the QThread event and shared process event, then cancels pending futures and waits for workers to release their decoder queues and memory reservations. Pause stops submission of new files; already-running files finish before the pause takes effect.
-- The CPU worker process pool currently applies only to fingerprint extraction. Pairwise fingerprint comparison remains serialized in the parent. GPU/CUDA and multi-GPU execution are not implemented; do not report GPU use.
+- The CPU process pool applies to both per-file fingerprint extraction and pairwise comparison. Comparison workers use process-local SQLite readers and a two-entry LRU fingerprint cache; the parent analysis thread serializes all writes. The optional CUDA FFT backend is implemented separately; multi-GPU execution is not implemented.
 - Keep the spawn-safe application entry point and call multiprocessing.freeze_support(). Worker entry functions and process initializers must remain module-level/pickleable.
 - CI tests verify worker-count resolution and memory/CPU clamping. Real Windows multi-process cancellation, CPU scaling, and large-corpus RAM behavior still require manual profiling.
 
@@ -1114,3 +1114,15 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - ComputeBackendError identifies accelerator initialization/kernel failures. When allow_cpu_fallback is true, retry that file from the beginning on CPU. Decoder/I/O errors must not be mistaken for accelerator failures or silently retried as CPU tasks.
 - Windows optional install_gpu.bat installs PyTorch 2.15.0 for CUDA 13.2. The 2.15.0 cu132 wheel list includes Windows x64 cp312-cp315; supported CUDA SASS architectures are Turing and newer. Do not require a locally installed CUDA Toolkit; users need a compatible NVIDIA driver.
 - There is one selected CUDA device only. Multi-GPU distribution, GPU comparison kernels, and actual performance claims require separate implementation and device benchmarks.
+
+
+## 35. CPU-parallel pair comparison
+
+- Pairwise comparison uses ProcessPoolExecutor when the effective CPU worker count exceeds one. Resolve the worker count with the same CPU/IO/RAM limits as fingerprint extraction.
+- The comparison process initializer creates its own AudioIndexStore connection and process-local two-entry LRU fingerprint cache. Each task receives only the compact comparison-job metadata, loads the required persisted fingerprints, and returns numeric comparison output.
+- Do not send entire fingerprint arrays through multiprocessing IPC for every pair. Keep the per-process cache bounded; do not materialize the full pending job list in memory.
+- Limit pending futures to twice the effective process count. The QThread consumes completions and alone performs SQLite writes/failure-state updates.
+- Use WAL readers and independent connections. Do not share sqlite3 connections across processes.
+- Cancellation propagates through a shared multiprocessing event. Pause stops job submission; in-flight comparisons may finish before pause/cancel completes.
+- If either input file failed fingerprint extraction, mark the associated comparison job failed in the parent without scheduling it.
+- GPU FFT mode still uses CPU process workers for pairwise comparisons. GPU compute currently applies to a single selected CUDA device for the FFT stage only.
