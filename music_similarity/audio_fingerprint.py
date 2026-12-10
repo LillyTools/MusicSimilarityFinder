@@ -455,6 +455,7 @@ def extract_audio_fingerprint(
     finally:
         _add_metric(metrics, "extract_wall_seconds", perf_counter() - extract_started)
 
+
 def _sample_positions(values: list[int], maximum: int = 24) -> list[int]:
     if len(values) <= maximum:
         return values
