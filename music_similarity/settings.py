@@ -34,6 +34,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "max_seconds": 5.0,
         "combine": "AND",
     },
+    "comparison_filter": {
+        "min_similarity_percent": 0.0,
+    },
     "parallel": {
         "enabled": True,
         "cpu_workers": "auto",
@@ -109,7 +112,7 @@ def load_settings() -> tuple[dict[str, Any], Path]:
             if isinstance(item, (str, os.PathLike)) and str(item).strip()
         ]
         # Validate scalar/container types before constructing Qt controls.
-        for section in ("scan", "cache", "duration_filter", "parallel", "memory", "compute", "ui"):
+        for section in ("scan", "cache", "duration_filter", "comparison_filter", "parallel", "memory", "compute", "ui"):
             if not isinstance(settings.get(section), dict):
                 settings[section] = copy.deepcopy(DEFAULT_SETTINGS[section])
         for key in ("use_percent", "use_seconds"):
@@ -132,6 +135,18 @@ def load_settings() -> tuple[dict[str, Any], Path]:
                 settings["scan"][key] = DEFAULT_SETTINGS["scan"][key]
         if str(settings["duration_filter"].get("combine", "AND")).upper() not in ("AND", "OR"):
             settings["duration_filter"]["combine"] = "AND"
+        try:
+            minimum_similarity = float(
+                settings["comparison_filter"].get("min_similarity_percent", 0.0)
+            )
+            if not math.isfinite(minimum_similarity):
+                raise ValueError("Non-finite minimum similarity percentage")
+            minimum_similarity = min(100.0, max(0.0, minimum_similarity))
+            settings["comparison_filter"]["min_similarity_percent"] = round(
+                minimum_similarity * 10.0
+            ) / 10.0
+        except (TypeError, ValueError):
+            settings["comparison_filter"]["min_similarity_percent"] = 0.0
         if settings["memory"].get("mode") not in ("auto", "manual"):
             settings["memory"]["mode"] = "auto"
         try:
