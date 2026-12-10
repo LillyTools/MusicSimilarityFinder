@@ -11,6 +11,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from threading import Event
+from time import perf_counter
 from typing import Iterable
 
 import numpy as np
@@ -29,6 +30,11 @@ _MAX_ANCHOR_PEAKS = 4
 _MAX_TARGET_PEAKS = 2
 # Larger batches reduce GPU transfer/launch/synchronization overhead while remaining bounded.
 _MAX_FFT_BATCH_FRAMES = 512
+
+
+def _add_metric(metrics: dict[str, float | int] | None, key: str, value: float | int) -> None:
+    if metrics is not None:
+        metrics[key] = metrics.get(key, 0) + value
 
 
 @dataclass(frozen=True)
@@ -212,20 +218,22 @@ def extract_audio_fingerprint(
     compute_device: str = "cpu",
     gpu_memory_mb: int = 0,
     fft_backend_instance: object | None = None,
+    metrics: dict[str, float | int] | None = None,
 ) -> AudioFingerprint:
-    """Extract landmarks incrementally from AudioBlock-like objects.
+    """Extract landmarks incrementally and optionally collect stage metrics.
 
-    The input iterator should yield mono float32 blocks at sample_rate. Block
-    reservations are released as soon as each block has been consumed. Only a
-    short FFT overlap, a bounded FFT batch, per-frame peak bins and the compact
-    landmark output remain in memory; decoded PCM for the complete track is
-    never accumulated.
+    Metrics are accumulated into the supplied dictionary. Timings distinguish
+    input wait, frame preparation, FFT, peak extraction, landmark generation,
+    and final sort/dedup work. The input PCM is never accumulated for the
+    complete recording.
     """
+    extract_started = perf_counter()
     if sample_rate < 1 or fft_size < 256 or hop_size < 1 or hop_size > fft_size:
         raise ValueError("Invalid sample rate or FFT configuration")
     if max_frequency_hz <= 0 or max_frequency_hz >= sample_rate // 2:
         raise ValueError("max_frequency_hz must be below the Nyquist frequency")
 
+    setup_started = perf_counter()
     window = np.hanning(fft_size).astype(np.float32)
     if fft_backend_instance is not None:
         fft_backend = fft_backend_instance
@@ -243,157 +251,209 @@ def extract_audio_fingerprint(
         fft_backend = None
     min_bin = max(2, int(round(35.0 * fft_size / sample_rate)))
     max_bin = min(fft_size // 2 - 1, int(max_frequency_hz * fft_size / sample_rate))
+    _add_metric(metrics, "setup_seconds", perf_counter() - setup_started)
 
-    # Landmark generation needs only the previous seven frames. Keep a
-    # fixed-width rolling peak matrix so each FFT batch can be post-processed
-    # with NumPy array operations instead of nested Python loops.
     peak_history = np.empty((0, _DEFAULT_PEAKS_PER_FRAME), dtype=np.int32)
     hashes = array("I")
     positions = array("I")
     frame_count = 0
     tail = np.empty(0, dtype=np.float32)
 
-    for block in audio_blocks:
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        block_reservation = getattr(block, "reservation", None)
-        scratch_reservation = None
-        try:
-            block_rate = int(getattr(block, "sample_rate", sample_rate))
-            if block_rate != sample_rate:
-                raise ValueError(
-                    f"Expected {sample_rate} Hz mono blocks, received {block_rate} Hz"
-                )
-            samples = np.asarray(block.samples, dtype=np.float32).reshape(-1)
-            if samples.size == 0:
-                continue
-            # Keep decoder-owned buffers unchanged and sanitize damaged samples.
-            samples = np.nan_to_num(samples, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
-            combined_bytes = (tail.size + samples.size) * np.dtype(np.float32).itemsize
-            scratch_reservation = _reserve(memory_budget, combined_bytes, cancel_event)
-            if memory_budget is not None and combined_bytes and scratch_reservation is None:
-                break
-            combined = np.concatenate((tail, samples)) if tail.size else samples
-            if combined.size < fft_size:
-                tail = np.array(combined, dtype=np.float32, copy=True)
-                continue
+    def timed_blocks():
+        iterator = iter(audio_blocks)
+        while True:
+            wait_started = perf_counter()
+            try:
+                block = next(iterator)
+            except StopIteration:
+                _add_metric(metrics, "input_wait_seconds", perf_counter() - wait_started)
+                return
+            _add_metric(metrics, "input_wait_seconds", perf_counter() - wait_started)
+            yield block
 
-            frame_total = 1 + (combined.size - fft_size) // hop_size
-            windows = np.lib.stride_tricks.sliding_window_view(combined, fft_size)[::hop_size]
-            for start in range(0, frame_total, _MAX_FFT_BATCH_FRAMES):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                stop = min(frame_total, start + _MAX_FFT_BATCH_FRAMES)
-                frame_batch_count = stop - start
-                workspace_bytes = frame_batch_count * (
-                    fft_size * 4 + (fft_size // 2 + 1) * 24
-                )
-                workspace_reservation = _reserve(
-                    memory_budget, workspace_bytes, cancel_event
-                )
-                if memory_budget is not None and workspace_bytes and workspace_reservation is None:
-                    break
-                try:
-                    frame_batch = np.asarray(windows[start:stop], dtype=np.float32)
-                    if fft_backend is None:
-                        windowed = frame_batch * window
-                        spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
-                    else:
-                        spectra = fft_backend.magnitudes(frame_batch, window)
-                    current_peaks = _frame_peaks_batch(
-                        spectra,
-                        min_bin=min_bin,
-                        max_bin=max_bin,
-                        peak_count=_DEFAULT_PEAKS_PER_FRAME,
-                    )
-                    combined_peaks = (
-                        np.concatenate((peak_history, current_peaks), axis=0)
-                        if peak_history.shape[0]
-                        else current_peaks
-                    )
-                    history_count = int(peak_history.shape[0])
-                    base_frame = frame_count - history_count
-                    combined_count = int(combined_peaks.shape[0])
-
-                    # Only emit landmarks whose target frame belongs to this
-                    # newly processed batch. Earlier targets were emitted by
-                    # the preceding batch already.
-                    for delta in _TARGET_FRAME_DELTAS:
-                        anchor_start = max(0, history_count - delta)
-                        anchor_stop = combined_count - delta
-                        if anchor_stop <= anchor_start:
-                            continue
-                        anchors = combined_peaks[
-                            anchor_start:anchor_stop, :_MAX_ANCHOR_PEAKS
-                        ]
-                        targets = combined_peaks[
-                            anchor_start + delta:anchor_stop + delta,
-                            :_MAX_TARGET_PEAKS,
-                        ]
-                        valid = (
-                            (anchors[:, :, None] >= 0)
-                            & (targets[:, None, :] >= 0)
-                        )
-                        if not np.any(valid):
-                            continue
-                        anchor_groups = np.minimum(1023, anchors // 2)
-                        target_groups = np.minimum(1023, targets // 2)
-                        batch_hashes = (
-                            (anchor_groups[:, :, None] << 18)
-                            | (target_groups[:, None, :] << 8)
-                            | int(delta)
-                        )
-                        anchor_frames = np.arange(
-                            base_frame + anchor_start,
-                            base_frame + anchor_stop,
-                            dtype=np.uint32,
-                        )
-                        batch_positions = np.broadcast_to(
-                            anchor_frames[:, None, None],
-                            valid.shape,
-                        )
-                        hashes.frombytes(
-                            batch_hashes[valid].astype("<u4", copy=False).tobytes()
-                        )
-                        positions.frombytes(
-                            batch_positions[valid].astype("<u4", copy=False).tobytes()
-                        )
-
-                    frame_count += int(current_peaks.shape[0])
-                    peak_history = combined_peaks[-max(_TARGET_FRAME_DELTAS):].copy()
-                finally:
-                    if workspace_reservation is not None:
-                        workspace_reservation.release()
-
-            consumed_samples = frame_total * hop_size
-            tail = np.array(combined[consumed_samples:], dtype=np.float32, copy=True)
+    try:
+        for block in timed_blocks():
             if cancel_event is not None and cancel_event.is_set():
                 break
-        finally:
-            if scratch_reservation is not None:
-                scratch_reservation.release()
-            if block_reservation is not None:
-                block_reservation.release()
-            elif hasattr(block, "release"):
-                block.release()
+            block_reservation = getattr(block, "reservation", None)
+            scratch_reservation = None
+            try:
+                prepare_started = perf_counter()
+                block_rate = int(getattr(block, "sample_rate", sample_rate))
+                if block_rate != sample_rate:
+                    raise ValueError(
+                        f"Expected {sample_rate} Hz mono blocks, received {block_rate} Hz"
+                    )
+                samples = np.asarray(block.samples, dtype=np.float32).reshape(-1)
+                if samples.size == 0:
+                    _add_metric(metrics, "buffer_prepare_seconds", perf_counter() - prepare_started)
+                    _add_metric(metrics, "input_blocks", 1)
+                    continue
+                _add_metric(metrics, "input_blocks", 1)
+                _add_metric(metrics, "input_samples", int(samples.size))
+                samples = np.nan_to_num(samples, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+                combined_bytes = (tail.size + samples.size) * np.dtype(np.float32).itemsize
+                scratch_reservation = _reserve(memory_budget, combined_bytes, cancel_event)
+                if memory_budget is not None and combined_bytes and scratch_reservation is None:
+                    _add_metric(metrics, "buffer_prepare_seconds", perf_counter() - prepare_started)
+                    break
+                combined = np.concatenate((tail, samples)) if tail.size else samples
+                if combined.size < fft_size:
+                    tail = np.array(combined, dtype=np.float32, copy=True)
+                    _add_metric(metrics, "buffer_prepare_seconds", perf_counter() - prepare_started)
+                    continue
 
-    if hashes:
-        hash_values = np.frombuffer(hashes.tobytes(), dtype="<u4")
-        frame_values = np.frombuffer(positions.tobytes(), dtype="<u4")
-        landmarks = np.column_stack((hash_values, frame_values)).astype(np.uint32, copy=False)
-        order = np.lexsort((landmarks[:, 1], landmarks[:, 0]))
-        landmarks = np.unique(landmarks[order], axis=0)
-    else:
-        landmarks = np.empty((0, 2), dtype=np.uint32)
+                frame_total = 1 + (combined.size - fft_size) // hop_size
+                windows = np.lib.stride_tricks.sliding_window_view(combined, fft_size)[::hop_size]
+                _add_metric(metrics, "buffer_prepare_seconds", perf_counter() - prepare_started)
 
-    return AudioFingerprint(
-        landmarks=landmarks,
-        frame_count=frame_count,
-        sample_rate=sample_rate,
-        hop_size=hop_size,
-        algorithm_version=FINGERPRINT_VERSION,
-    )
+                for batch_start in range(0, frame_total, _MAX_FFT_BATCH_FRAMES):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    batch_prepare_started = perf_counter()
+                    stop = min(frame_total, batch_start + _MAX_FFT_BATCH_FRAMES)
+                    frame_batch_count = stop - batch_start
+                    workspace_bytes = frame_batch_count * (
+                        fft_size * 4 + (fft_size // 2 + 1) * 24
+                    )
+                    workspace_reservation = _reserve(
+                        memory_budget, workspace_bytes, cancel_event
+                    )
+                    if memory_budget is not None and workspace_bytes and workspace_reservation is None:
+                        _add_metric(
+                            metrics,
+                            "batch_prepare_seconds",
+                            perf_counter() - batch_prepare_started,
+                        )
+                        break
+                    try:
+                        frame_batch = np.asarray(windows[batch_start:stop], dtype=np.float32)
+                        _add_metric(
+                            metrics,
+                            "batch_prepare_seconds",
+                            perf_counter() - batch_prepare_started,
+                        )
 
+                        fft_started = perf_counter()
+                        if fft_backend is None:
+                            windowed = frame_batch * window
+                            spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
+                        else:
+                            spectra = fft_backend.magnitudes(frame_batch, window)
+                        _add_metric(metrics, "fft_seconds", perf_counter() - fft_started)
+                        _add_metric(metrics, "fft_calls", 1)
+                        _add_metric(metrics, "fft_frames", int(frame_batch_count))
+
+                        peak_started = perf_counter()
+                        current_peaks = _frame_peaks_batch(
+                            spectra,
+                            min_bin=min_bin,
+                            max_bin=max_bin,
+                            peak_count=_DEFAULT_PEAKS_PER_FRAME,
+                        )
+                        _add_metric(metrics, "peak_extraction_seconds", perf_counter() - peak_started)
+                        _add_metric(metrics, "peak_frames", int(current_peaks.shape[0]))
+
+                        landmark_started = perf_counter()
+                        combined_peaks = (
+                            np.concatenate((peak_history, current_peaks), axis=0)
+                            if peak_history.shape[0]
+                            else current_peaks
+                        )
+                        history_count = int(peak_history.shape[0])
+                        base_frame = frame_count - history_count
+                        combined_count = int(combined_peaks.shape[0])
+
+                        for delta in _TARGET_FRAME_DELTAS:
+                            anchor_start = max(0, history_count - delta)
+                            anchor_stop = combined_count - delta
+                            if anchor_stop <= anchor_start:
+                                continue
+                            anchors = combined_peaks[
+                                anchor_start:anchor_stop, :_MAX_ANCHOR_PEAKS
+                            ]
+                            targets = combined_peaks[
+                                anchor_start + delta:anchor_stop + delta,
+                                :_MAX_TARGET_PEAKS,
+                            ]
+                            valid = (
+                                (anchors[:, :, None] >= 0)
+                                & (targets[:, None, :] >= 0)
+                            )
+                            valid_count = int(np.count_nonzero(valid))
+                            if not valid_count:
+                                continue
+                            anchor_groups = np.minimum(1023, anchors // 2)
+                            target_groups = np.minimum(1023, targets // 2)
+                            batch_hashes = (
+                                (anchor_groups[:, :, None] << 18)
+                                | (target_groups[:, None, :] << 8)
+                                | int(delta)
+                            )
+                            anchor_frames = np.arange(
+                                base_frame + anchor_start,
+                                base_frame + anchor_stop,
+                                dtype=np.uint32,
+                            )
+                            batch_positions = np.broadcast_to(
+                                anchor_frames[:, None, None],
+                                valid.shape,
+                            )
+                            hashes.frombytes(
+                                batch_hashes[valid].astype("<u4", copy=False).tobytes()
+                            )
+                            positions.frombytes(
+                                batch_positions[valid].astype("<u4", copy=False).tobytes()
+                            )
+                            _add_metric(metrics, "landmark_candidates", valid_count)
+
+                        frame_count += int(current_peaks.shape[0])
+                        peak_history = combined_peaks[-max(_TARGET_FRAME_DELTAS):].copy()
+                        _add_metric(
+                            metrics,
+                            "landmark_build_seconds",
+                            perf_counter() - landmark_started,
+                        )
+                    finally:
+                        if workspace_reservation is not None:
+                            workspace_reservation.release()
+
+                prepare_started = perf_counter()
+                consumed_samples = frame_total * hop_size
+                tail = np.array(combined[consumed_samples:], dtype=np.float32, copy=True)
+                _add_metric(metrics, "buffer_prepare_seconds", perf_counter() - prepare_started)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+            finally:
+                if scratch_reservation is not None:
+                    scratch_reservation.release()
+                if block_reservation is not None:
+                    block_reservation.release()
+                elif hasattr(block, "release"):
+                    block.release()
+
+        finalize_started = perf_counter()
+        if hashes:
+            hash_values = np.frombuffer(hashes.tobytes(), dtype="<u4")
+            frame_values = np.frombuffer(positions.tobytes(), dtype="<u4")
+            landmarks = np.column_stack((hash_values, frame_values)).astype(np.uint32, copy=False)
+            order = np.lexsort((landmarks[:, 1], landmarks[:, 0]))
+            landmarks = np.unique(landmarks[order], axis=0)
+        else:
+            landmarks = np.empty((0, 2), dtype=np.uint32)
+        _add_metric(metrics, "finalize_seconds", perf_counter() - finalize_started)
+        _add_metric(metrics, "raw_landmarks", len(hashes))
+        _add_metric(metrics, "final_landmarks", int(landmarks.shape[0]))
+
+        return AudioFingerprint(
+            landmarks=landmarks,
+            frame_count=frame_count,
+            sample_rate=sample_rate,
+            hop_size=hop_size,
+            algorithm_version=FINGERPRINT_VERSION,
+        )
+    finally:
+        _add_metric(metrics, "extract_wall_seconds", perf_counter() - extract_started)
 
 def _sample_positions(values: list[int], maximum: int = 24) -> list[int]:
     if len(values) <= maximum:
