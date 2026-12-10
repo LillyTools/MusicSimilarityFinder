@@ -979,8 +979,8 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 ### 다음 구현 우선순위
 
 1. 실제 Windows에서 폴더/결과 UI, PyAV 코덱 지원, SQLite 캐시, 중지/재개를 확인한다.
-2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다.
-3. 랜드마크 알고리즘의 false positive/negative, precision/recall, 처리 시간, 지문 크기를 측정하고 full-recording coverage 기준을 보수적으로 정한다. 검증 전 자동 그룹화를 금지한다.
+2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다. Results 탭의 CSV export를 사용한다.
+3. `python -m music_similarity.validation <reviewed.csv>`로 score threshold sweep을 생성한다. precision/recall/F1, false-positive/false-negative counts를 읽고, 데이터셋 분포와 full-recording coverage를 함께 검토한다. 검증 전 자동 그룹화를 금지한다.
 4. decode/fingerprint 경계의 BoundedTaskQueue가 연결되어 있다. 다음으로 labelled corpus를 저장·재생성하는 데이터셋 관리 절차를 만들고, 비교 단계 큐와 작업자 병렬화는 별도 벤치마크 후 결정한다.
 5. 검증된 기준에 따른 자동 그룹/그룹 단위 검토 UI와 waveform/spectrogram 시각화를 구현한다. A/B 순차 재생, landmark scatter plot, 개별 쌍의 manual review labels는 Results 테이블에 연결되어 있다.
 6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.
@@ -1057,3 +1057,11 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Decoder exceptions are propagated to the file-level error handler after queued blocks are drained. A partial fingerprint is not saved after a decoding error.
 - Keep pair-comparison jobs in their existing SQLite streaming iterator for now. Do not add pair-level concurrency until CPU/GIL, cache access, SQLite write contention, and RAM requirements have been benchmarked.
 - Tests cover ordering, decoder error propagation, cancellation, early consumer exit, and zero remaining MemoryBudget reservations.
+
+
+## 30. Reviewing labelled data with threshold sweeps
+
+- Run `python -m music_similarity.validation <reviewed.csv>` on a Results-tab CSV export. The default output is `<input>_threshold_sweep.csv`; `--step` controls the 0..1 threshold interval (default 0.01).
+- Only `same_recording` and `different_recording` are used as positive/negative labels. `hold` and `unreviewed` rows are counted but excluded. Invalid labels, non-finite scores, or scores outside 0..1 are input errors.
+- Metrics include TP, FP, TN, FN, precision, recall, specificity, F1, accuracy, false-positive rate, and false-negative rate. The rule is score >= threshold => predicted positive.
+- Do not automatically select a production threshold from this sweep. Report sample counts and dataset coverage; inspect false positives and false negatives with listening review before any classification policy is proposed.

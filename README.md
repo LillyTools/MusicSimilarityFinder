@@ -827,3 +827,18 @@ CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨�
 - `install.bat`은 Python 3.15, 3.14, 3.13, 3.12 순으로 탐색한다. 기존 `.venv`도 Python 3.12 이상인지 확인한다.
 - `update.bat` 및 `install.bat`은 `--only-binary=av`를 사용해 PyAV 소스 빌드를 시도하지 않는다. 지원되는 바이너리 휠이 없으면 C++ 컴파일을 시작하는 대신 설치 오류를 알린다.
 - Python 3.11 이하의 기존 가상환경은 재사용하지 않는다. 해당 환경을 제거하고 Python 3.12 이상으로 `install.bat`을 실행해야 한다.
+
+
+## 29. 검토 라벨 데이터셋 임계값 평가
+
+Results 탭에서 내보낸 CSV를 사용해 실험 점수의 threshold별 지표를 계산할 수 있다.
+
+```bat
+.venv\Scripts\python.exe -m music_similarity.validation "C:\path\reviewed_comparisons.csv"
+```
+
+- 기본 출력은 입력 파일 옆의 `<파일명>_threshold_sweep.csv`이며 UTF-8 BOM으로 저장한다.
+- `--step 0.01`이 기본값이며 0~1 구간을 포함해 임계값별 지표를 계산한다. 다른 간격은 `--step 0.05`처럼 지정할 수 있다.
+- `same_recording`은 양성, `different_recording`은 음성 라벨로 사용한다. `hold`와 `unreviewed`는 평가에서 제외하고 개수를 별도로 보고한다.
+- 각 임계값에 대해 TP/FP/TN/FN, precision, recall, specificity, F1, accuracy, FPR, FNR을 기록한다. score가 임계값과 같으면 positive로 계산한다.
+- 이 도구는 검증 지표를 보고할 뿐 최적 임계값을 선택하거나 제품 설정을 변경하지 않는다. 양성/음성 사례가 충분히 다양하고 대표적인지 사람이 확인해야 하며, 실험 score로 자동 그룹화/삭제를 활성화하지 않는다.
