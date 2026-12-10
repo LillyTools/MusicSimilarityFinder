@@ -1,0 +1,33 @@
+"""Settings migration tests for optional GPU compute."""
+from __future__ import annotations
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from music_similarity.settings import DEFAULT_SETTINGS, load_settings
+
+
+class ComputeSettingsTests(unittest.TestCase):
+    def test_gpu_settings_default_to_auto_and_cpu_fallback(self):
+        self.assertEqual(DEFAULT_SETTINGS["compute"]["mode"], "auto")
+        self.assertTrue(DEFAULT_SETTINGS["compute"]["allow_cpu_fallback"])
+        self.assertEqual(DEFAULT_SETTINGS["compute"]["max_vram_mb"], 0)
+
+    def test_legacy_manual_mode_migrates_to_cuda_mode(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            settings_path = data_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps({"compute": {"mode": "manual", "selected_devices": ["cuda:1"]}}),
+                encoding="utf-8",
+            )
+            with patch("music_similarity.settings.get_data_directory", return_value=data_dir):
+                settings, returned_path = load_settings()
+        self.assertEqual(returned_path, settings_path)
+        self.assertEqual(settings["compute"]["mode"], "cuda")
+        self.assertEqual(settings["compute"]["selected_devices"], ["cuda:1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

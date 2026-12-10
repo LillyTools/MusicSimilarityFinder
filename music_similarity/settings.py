@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "mode": "auto",
         "selected_devices": [],
         "allow_cpu_fallback": True,
+        "max_vram_mb": 0,
     },
     "ui": {
         "window_width": 1280,
@@ -152,12 +153,18 @@ def load_settings() -> tuple[dict[str, Any], Path]:
                 except (TypeError, ValueError):
                     settings["parallel"][key] = "auto"
 
-        if settings["compute"].get("mode") not in ("auto", "cpu", "manual"):
+        if settings["compute"].get("mode") == "manual":
+            settings["compute"]["mode"] = "cuda"
+        if settings["compute"].get("mode") not in ("auto", "cpu", "cuda"):
             settings["compute"]["mode"] = "auto"
         if not isinstance(settings["compute"].get("selected_devices"), list):
             settings["compute"]["selected_devices"] = []
         if not isinstance(settings["compute"].get("allow_cpu_fallback"), bool):
             settings["compute"]["allow_cpu_fallback"] = True
+        try:
+            settings["compute"]["max_vram_mb"] = min(262144, max(0, int(settings["compute"].get("max_vram_mb", 0))))
+        except (TypeError, ValueError):
+            settings["compute"]["max_vram_mb"] = 0
 
         for key, default in (("window_width", 1280), ("window_height", 820)):
             try:

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
+from .compute_backend import list_cuda_devices
 
 
 class SettingsDialog(QDialog):
@@ -185,6 +186,60 @@ class SettingsDialog(QDialog):
         memory_form.addRow(block_label, self.block_seconds)
         performance_layout.addWidget(memory_group)
 
+        compute_group = QGroupBox(tr("compute_group", language))
+        compute_form = QFormLayout(compute_group)
+        self.compute_mode = QComboBox()
+        self.compute_mode.addItem(tr("compute_auto", language), "auto")
+        self.compute_mode.addItem(tr("compute_cpu", language), "cpu")
+        self.compute_mode.addItem(tr("compute_cuda", language), "cuda")
+        current_mode = str(settings["compute"].get("mode", "auto"))
+        if current_mode == "manual":
+            current_mode = "cuda"
+        self.compute_mode.setCurrentIndex(max(0, self.compute_mode.findData(current_mode)))
+        self.compute_mode.setToolTip(tr("compute_mode_tip", language))
+
+        self.compute_device = QComboBox()
+        devices, device_status = list_cuda_devices()
+        for device in devices:
+            memory_gb = device["total_memory"] / (1024 ** 3)
+            label = f'{device["device"]} · {device["name"]} · {memory_gb:.1f} GB · SM {device["capability"]}'
+            self.compute_device.addItem(label, device["device"])
+        selected_devices = settings["compute"].get("selected_devices", [])
+        selected_device = str(selected_devices[0]) if selected_devices else ""
+        if selected_device and self.compute_device.findData(selected_device) < 0:
+            self.compute_device.addItem(
+                tr("compute_device_unavailable", language, device=selected_device),
+                selected_device,
+            )
+        if self.compute_device.count() == 0:
+            self.compute_device.addItem(tr("compute_no_cuda_devices", language), "")
+        self.compute_device.setCurrentIndex(max(0, self.compute_device.findData(selected_device)))
+        self.compute_device.setToolTip(tr("compute_device_tip", language))
+
+        self.allow_cpu_fallback = QCheckBox(tr("compute_cpu_fallback", language))
+        self.allow_cpu_fallback.setChecked(bool(settings["compute"].get("allow_cpu_fallback", True)))
+        self.allow_cpu_fallback.setToolTip(tr("compute_cpu_fallback_tip", language))
+
+        self.max_vram = QSpinBox()
+        self.max_vram.setRange(0, 262144)
+        self.max_vram.setSuffix(" MB")
+        self.max_vram.setSpecialValueText(tr("memory_auto", language))
+        self.max_vram.setValue(int(settings["compute"].get("max_vram_mb", 0) or 0))
+        self.max_vram.setToolTip(tr("compute_vram_tip", language))
+
+        compute_status = QLabel(tr("compute_probe_status", language, status=device_status))
+        compute_status.setWordWrap(True)
+        compute_form.addRow(QLabel(tr("compute_mode", language)), self.compute_mode)
+        compute_form.addRow(QLabel(tr("compute_device", language)), self.compute_device)
+        compute_form.addRow(QLabel(tr("compute_vram", language)), self.max_vram)
+        compute_form.addRow(self.allow_cpu_fallback)
+        performance_layout.addWidget(compute_group)
+        self.compute_mode.currentIndexChanged.connect(
+            lambda _index: self.compute_device.setEnabled(self.compute_mode.currentData() == "cuda")
+        )
+        self.compute_device.setEnabled(self.compute_mode.currentData() == "cuda")
+        performance_layout.addWidget(compute_status)
+
         performance_note = QLabel(tr("performance_current_status", language))
         performance_note.setWordWrap(True)
         performance_layout.addWidget(performance_note)
@@ -197,6 +252,7 @@ class SettingsDialog(QDialog):
             self.use_percent, self.max_percent, self.use_seconds, self.max_seconds,
             self.combine, self.parallel_enabled, self.cpu_workers, self.io_workers,
             self.memory_mode, self.max_ram, self.block_seconds,
+            self.compute_mode, self.compute_device, self.allow_cpu_fallback, self.max_vram,
         ]
         for control in self.controls:
             control.setMouseTracking(True)
@@ -235,4 +291,9 @@ class SettingsDialog(QDialog):
         self.values["memory"]["mode"] = self.memory_mode.currentData()
         self.values["memory"]["max_ram_mb"] = self.max_ram.value()
         self.values["memory"]["audio_block_seconds"] = self.block_seconds.value()
+        self.values["compute"]["mode"] = str(self.compute_mode.currentData())
+        selected_device = str(self.compute_device.currentData() or "")
+        self.values["compute"]["selected_devices"] = [selected_device] if selected_device else []
+        self.values["compute"]["allow_cpu_fallback"] = self.allow_cpu_fallback.isChecked()
+        self.values["compute"]["max_vram_mb"] = self.max_vram.value()
         super().accept()

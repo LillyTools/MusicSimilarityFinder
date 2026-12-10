@@ -21,6 +21,7 @@ from .audio_fingerprint import (
     extract_audio_fingerprint,
 )
 from .database import AudioIndexStore
+from .compute_backend import ComputeBackendError, resolve_compute_device
 from .memory_budget import MemoryBudget
 from .review_export import export_reviewed_comparisons
 
@@ -87,6 +88,9 @@ def _fingerprint_file_task(
     block_seconds: float,
     memory_budget_bytes: int,
     cancel_event=None,
+    compute_device: str = "cpu",
+    gpu_memory_mb: int = 0,
+    allow_cpu_fallback: bool = True,
 ) -> dict[str, Any]:
     """Decode and fingerprint one file in an isolated worker process/thread."""
     event = cancel_event if cancel_event is not None else _PROCESS_CANCEL_EVENT
@@ -96,7 +100,7 @@ def _fingerprint_file_task(
     file_revision = int(record["file_revision"])
     if event.is_set():
         return {"file_id": file_id, "file_revision": file_revision, "cancelled": True}
-    try:
+    def extract_for_device(device: str) -> AudioFingerprint:
         budget = MemoryBudget(max(1, int(memory_budget_bytes)))
         blocks = _iter_bounded_audio_blocks(
             record["path"],
@@ -105,18 +109,32 @@ def _fingerprint_file_task(
             memory_budget=budget,
             cancel_event=event,
         )
-        fingerprint = extract_audio_fingerprint(
+        return extract_audio_fingerprint(
             blocks,
             sample_rate=DEFAULT_SAMPLE_RATE,
             memory_budget=budget,
             cancel_event=event,
+            compute_device=device,
+            gpu_memory_mb=gpu_memory_mb,
         )
+
+    try:
+        actual_device = str(compute_device)
+        try:
+            fingerprint = extract_for_device(actual_device)
+        except ComputeBackendError as exc:
+            if not actual_device.startswith("cuda") or not allow_cpu_fallback or event.is_set():
+                raise
+            logger.warning("CUDA fingerprint extraction failed for %s; retrying on CPU: %s", record["path"], exc)
+            fingerprint = extract_for_device("cpu")
+            actual_device = "cpu"
         if event.is_set():
             return {"file_id": file_id, "file_revision": file_revision, "cancelled": True}
         return {
             "file_id": file_id,
             "file_revision": file_revision,
             "fingerprint": fingerprint,
+            "compute_device": actual_device,
             "cancelled": False,
         }
     except Exception as exc:
@@ -271,6 +289,7 @@ class FingerprintComparisonWorker(QThread):
         duration_settings: dict[str, Any],
         memory_settings: dict[str, Any],
         parallel_settings: dict[str, Any] | None = None,
+        compute_settings: dict[str, Any] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -279,6 +298,7 @@ class FingerprintComparisonWorker(QThread):
         self.duration_settings = dict(duration_settings)
         self.memory_settings = dict(memory_settings)
         self.parallel_settings = dict(parallel_settings or {})
+        self.compute_settings = dict(compute_settings or {})
         self._cancelled = Event()
         self._process_cancel_event = None
         self._pause_condition = Condition()
@@ -357,12 +377,17 @@ class FingerprintComparisonWorker(QThread):
             budget = MemoryBudget.from_settings(self.memory_settings)
             block_seconds = float(self.memory_settings.get("audio_block_seconds", 10.0))
             failed_files: dict[int, str] = {}
-            worker_count = resolve_cpu_worker_count(
+            compute_device = resolve_compute_device(self.compute_settings)
+            gpu_memory_mb = int(self.compute_settings.get("max_vram_mb", 0) or 0)
+            allow_cpu_fallback = bool(self.compute_settings.get("allow_cpu_fallback", True))
+            worker_count = 1 if compute_device.startswith("cuda") else resolve_cpu_worker_count(
                 self.parallel_settings,
                 budget.limit_bytes,
             )
+            summary["compute_device"] = compute_device
             per_worker_budget = max(1, budget.limit_bytes // worker_count)
             summary["cpu_workers"] = worker_count
+            logger.info("Fingerprint compute device: %s", compute_device)
             logger.info(
                 "Fingerprint extraction workers: %d process(es), %.1f MiB RAM budget per worker",
                 worker_count,
@@ -411,6 +436,9 @@ class FingerprintComparisonWorker(QThread):
                                     block_seconds,
                                     per_worker_budget,
                                     task_cancel_event,
+                                    compute_device,
+                                    gpu_memory_mb,
+                                    allow_cpu_fallback,
                                 )
                             else:
                                 future = executor.submit(
@@ -418,6 +446,10 @@ class FingerprintComparisonWorker(QThread):
                                     record,
                                     block_seconds,
                                     per_worker_budget,
+                                    None,
+                                    compute_device,
+                                    gpu_memory_mb,
+                                    allow_cpu_fallback,
                                 )
                             pending[future] = record
                             next_file_index += 1
@@ -461,6 +493,9 @@ class FingerprintComparisonWorker(QThread):
                                 )
                             else:
                                 fingerprint = outcome["fingerprint"]
+                                actual_device = str(outcome.get("compute_device", compute_device))
+                                if actual_device != compute_device:
+                                    logger.warning("File %s used CPU fallback after CUDA failure", record["path"])
                                 store.save_fingerprint(
                                     file_id=int(record["file_id"]),
                                     file_revision=int(record["file_revision"]),

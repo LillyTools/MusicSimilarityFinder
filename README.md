@@ -143,4 +143,20 @@ Python 3.12 이상인지 확인하세요. PyAV는 지원되는 바이너리 패�
 
 각 프로세스는 파일 하나의 지문을 계산해 반환하고, SQLite 캐시 저장은 메인 분석 작업에서 직렬 처리합니다. 현재 지문 추출 단계는 멀티코어를 사용하지만, 비교 쌍의 점수 계산은 아직 단일 작업으로 처리합니다. 처리량은 코덱, 파일 길이, 저장 장치, CPU, RAM에 따라 달라집니다.
 
-**GPU 가속은 아직 구현되지 않았습니다.** 설정에 GPU 장치 값이 남아 있더라도 현재 분석에서 GPU를 사용하지 않습니다. CUDA/PyTorch 장치 탐색과 실제 GPU 특징 계산은 후속 구현 단계입니다.
+### NVIDIA CUDA GPU 가속
+
+성능 설정의 **연산 모드**에서 자동 또는 NVIDIA GPU(CUDA)를 선택할 수 있습니다. GPU 지원 라이브러리는 기본 설치에 포함되지 않으므로, NVIDIA CUDA GPU를 사용하는 경우 프로젝트 폴더에서 **install_gpu.bat**을 한 번 실행하세요.
+
+- 선택 설치는 PyTorch 2.15.0 CUDA 13.2 Windows 휠을 설치합니다. 기본 install.bat/update.bat에는 GPU 패키지를 넣지 않았으므로 GPU가 없는 PC의 설치 크기와 실행 환경은 그대로 유지됩니다.
+- 현재 CUDA 백엔드는 STFT의 배치 FFT를 GPU에서 계산합니다. 오디오 디코딩, 스펙트럼 피크 선택, 랜드마크 생성, 파일 간 비교는 CPU에서 수행합니다.
+- GPU 연산 단계에서는 한 번에 GPU 한 장만 사용합니다. 멀티 GPU 분산은 아직 구현되지 않았습니다.
+- 자동 모드는 CUDA GPU가 감지되면 GPU FFT를 사용하고, 아니면 CPU로 실행합니다. GPU 오류가 나면 기본 설정에서 해당 파일을 처음부터 CPU로 재분석합니다.
+- VRAM 자동 제한은 현재 여유 메모리에서 여유분을 남기도록 PyTorch 캐싱 할당자를 제한합니다. 다른 프로그램이나 CUDA 문맥이 사용하는 메모리를 완전히 제한하지는 않습니다.
+- 최신 PyTorch 2.15 CUDA 13.2 Windows 빌드는 Turing(Compute Capability 7.5) 이후 GPU 아키텍처를 대상으로 합니다. 더 오래된 NVIDIA GPU나 호환되지 않는 드라이버에서는 CUDA가 동작하지 않을 수 있으며 CPU 폴백을 사용할 수 있습니다.
+
+GPU 가속이 실제로 더 빠른지는 파일 길이, 파일 수, GPU, PCIe 전송 비용 등에 따라 다릅니다. 이 단계에서 FFT만 GPU로 옮겼으므로 모든 파일에서 속도 향상을 보장하지 않습니다. 멀티 GPU와 비교 쌍 병렬 처리는 후속 작업입니다.
+
+설치 후 **설정 → 성능 → 연산 장치**에서 감지된 CUDA 장치와 상태를 확인하세요. 설치/드라이버에 문제가 있으면 **자동** 또는 **CPU만 사용**으로 바꿀 수 있습니다.
+
+
+GPU 설치 참고: [PyTorch 공식 CUDA 설치 안내](https://pytorch.org/get-started/locally/) · [PyTorch 2.15 CUDA 아키텍처/호환성](https://github.com/pytorch/pytorch/blob/main/RELEASE.md)

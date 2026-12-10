@@ -946,6 +946,7 @@ class MainWindow(QMainWindow):
             dict(self.settings.get("duration_filter", {})),
             dict(self.settings.get("memory", {})),
             parallel_settings=dict(self.settings.get("parallel", {})),
+            compute_settings=dict(self.settings.get("compute", {})),
             parent=self,
         )
         self.fingerprint_worker.progress.connect(self._on_fingerprint_progress)

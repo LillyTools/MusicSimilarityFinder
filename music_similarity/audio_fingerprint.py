@@ -16,6 +16,7 @@ from typing import Iterable
 import numpy as np
 
 from .memory_budget import MemoryBudget, MemoryReservation
+from .compute_backend import CudaFftBackend
 
 FINGERPRINT_VERSION = "spectral-landmark-exp1"
 DEFAULT_SAMPLE_RATE = 22_050
@@ -148,6 +149,8 @@ def extract_audio_fingerprint(
     max_frequency_hz: int = DEFAULT_MAX_FREQUENCY_HZ,
     memory_budget: MemoryBudget | None = None,
     cancel_event: Event | None = None,
+    compute_device: str = "cpu",
+    gpu_memory_mb: int = 0,
 ) -> AudioFingerprint:
     """Extract landmarks incrementally from AudioBlock-like objects.
 
@@ -163,6 +166,10 @@ def extract_audio_fingerprint(
         raise ValueError("max_frequency_hz must be below the Nyquist frequency")
 
     window = np.hanning(fft_size).astype(np.float32)
+    fft_backend = CudaFftBackend(
+        str(compute_device),
+        max_memory_mb=int(gpu_memory_mb),
+    ) if str(compute_device).startswith("cuda") else None
     min_bin = max(2, int(round(35.0 * fft_size / sample_rate)))
     max_bin = min(fft_size // 2 - 1, int(max_frequency_hz * fft_size / sample_rate))
 
@@ -245,8 +252,11 @@ def extract_audio_fingerprint(
                     break
                 try:
                     frame_batch = np.asarray(windows[start:stop], dtype=np.float32)
-                    windowed = frame_batch * window
-                    spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
+                    if fft_backend is None:
+                        windowed = frame_batch * window
+                        spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
+                    else:
+                        spectra = fft_backend.magnitudes(frame_batch, window)
                     for row in spectra:
                         append_frame_peaks(
                             _frame_peaks(

@@ -1101,3 +1101,16 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - The CPU worker process pool currently applies only to fingerprint extraction. Pairwise fingerprint comparison remains serialized in the parent. GPU/CUDA and multi-GPU execution are not implemented; do not report GPU use.
 - Keep the spawn-safe application entry point and call multiprocessing.freeze_support(). Worker entry functions and process initializers must remain module-level/pickleable.
 - CI tests verify worker-count resolution and memory/CPU clamping. Real Windows multi-process cancellation, CPU scaling, and large-corpus RAM behavior still require manual profiling.
+
+
+## 34. Optional NVIDIA CUDA FFT backend
+
+- The base requirements remain CPU-only. Never add PyTorch to requirements.txt; it is a large optional GPU package with hardware/build-specific wheels.
+- music_similarity/compute_backend.py imports torch lazily. list_cuda_devices() reports only devices that PyTorch can actually access with torch.cuda.is_available().
+- compute.mode supports auto, cpu, and cuda. Auto selects the first usable CUDA device or CPU. Explicit CUDA honors the first configured selected_devices entry and obeys allow_cpu_fallback.
+- CUDA FFT is currently an optional implementation of the batched STFT magnitude operation only. The NumPy peak selection, landmark-pair hash generation, decoder, and pairwise fingerprint comparison remain CPU-side. Do not claim the whole pipeline is GPU accelerated.
+- CUDA mode is restricted to one file worker / one selected GPU at a time to avoid multiple process CUDA contexts and VRAM overcommit. CPU mode retains the configured ProcessPoolExecutor.
+- CudaFftBackend copies bounded frame batches to CUDA, executes torch.fft.rfft, and returns float32 magnitudes to NumPy for existing peak extraction. It applies a best-effort PyTorch allocator fraction based on currently free VRAM and optional max_vram_mb; this is not a hard total-VRAM guarantee.
+- ComputeBackendError identifies accelerator initialization/kernel failures. When allow_cpu_fallback is true, retry that file from the beginning on CPU. Decoder/I/O errors must not be mistaken for accelerator failures or silently retried as CPU tasks.
+- Windows optional install_gpu.bat installs PyTorch 2.15.0 for CUDA 13.2. The 2.15.0 cu132 wheel list includes Windows x64 cp312-cp315; supported CUDA SASS architectures are Turing and newer. Do not require a locally installed CUDA Toolkit; users need a compatible NVIDIA driver.
+- There is one selected CUDA device only. Multi-GPU distribution, GPU comparison kernels, and actual performance claims require separate implementation and device benchmarks.
