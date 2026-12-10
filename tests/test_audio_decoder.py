@@ -109,12 +109,21 @@ class AudioDecoderTests(unittest.TestCase):
             "error": type("Errors", (), {"InvalidDataError": type("InvalidDataError", (Exception,), {})}),
         })
 
+        metrics = {}
         with patch.dict("sys.modules", {"av": fake_av}):
             blocks = list(iter_audio_blocks(
-                "small-frames.wav", sample_rate=4, block_seconds=1
+                "small-frames.wav", sample_rate=4, block_seconds=1,
+                metrics=metrics,
             ))
 
         self.assertEqual([block.samples.size for block in blocks], [4, 4, 2])
+        self.assertEqual(metrics["decoder_packets"], 1)
+        self.assertEqual(metrics["decoder_frames"], 5)
+        self.assertEqual(metrics["decoder_samples"], 10)
+        self.assertEqual(metrics["decoder_blocks"], 3)
+        self.assertGreaterEqual(metrics["decoder_packet_decode_seconds"], 0.0)
+        self.assertGreaterEqual(metrics["decoder_resample_seconds"], 0.0)
+        self.assertGreaterEqual(metrics["decoder_buffer_seconds"], 0.0)
         np.testing.assert_allclose(
             np.concatenate([block.samples for block in blocks]),
             np.arange(0.1, 1.1, 0.1, dtype=np.float32),
