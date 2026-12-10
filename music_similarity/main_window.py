@@ -284,6 +284,9 @@ class MainWindow(QMainWindow):
         self.files_view.setToolTip(tr("resize_columns_tip", self.language))
         self._apply_fixed_file_columns()
         QTimer.singleShot(0, self._balance_file_columns)
+        # The table must be part of the right pane layout. Without this widget
+        # insertion, scan batches reach the model but remain invisible.
+        right_layout.addWidget(self.files_view, 1)
 
         splitter.addWidget(left)
         splitter.addWidget(right)

@@ -1,4 +1,5 @@
-# Minimal dependencies for the first runnable desktop foundation.
-# Audio fingerprinting / GPU packages will be selected after CPU algorithm validation.
+# Desktop UI, metadata scan, and incremental audio decoding.
 PySide6-Essentials>=6.8,<7
 mutagen>=1.47,<2
+av>=12,<17
+numpy>=1.26,<3

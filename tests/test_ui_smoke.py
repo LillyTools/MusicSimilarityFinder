@@ -43,6 +43,7 @@ class UiSmokeTests(unittest.TestCase):
             window.show()
             self.app.processEvents()
             self.assertEqual(window.tabs.count(), 3)
+            self.assertTrue(window.files_view.isVisible(), "Audio file table must be visible in the right pane")
             self.assertGreater(window.files_view.columnWidth(2), 0)
             self.assertGreater(window.files_view.columnWidth(3), 0)
             self.assertEqual(window.files_model.headers()[2], "Format")
