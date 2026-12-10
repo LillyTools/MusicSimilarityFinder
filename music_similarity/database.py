@@ -5,9 +5,10 @@ import json
 import math
 import os
 import sqlite3
+import zlib
 from pathlib import Path
 from threading import Event
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .duration_filter import generate_candidate_pairs
 
@@ -96,11 +97,57 @@ class AudioIndexStore:
                     )
                     """
                 )
+                job_columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(comparison_jobs)")
+                }
+                if "error_message" not in job_columns:
+                    connection.execute("ALTER TABLE comparison_jobs ADD COLUMN error_message TEXT")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_comparison_jobs_state "
                     "ON comparison_jobs(state, created_at)"
                 )
-                connection.execute("PRAGMA user_version = 2")
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS audio_fingerprints (
+                        file_id INTEGER NOT NULL REFERENCES audio_files(file_id) ON DELETE CASCADE,
+                        file_revision INTEGER NOT NULL CHECK(file_revision > 0),
+                        algorithm_version TEXT NOT NULL,
+                        frame_count INTEGER NOT NULL CHECK(frame_count >= 0),
+                        sample_rate INTEGER NOT NULL CHECK(sample_rate > 0),
+                        hop_size INTEGER NOT NULL CHECK(hop_size > 0),
+                        landmark_count INTEGER NOT NULL CHECK(landmark_count >= 0),
+                        compressed_payload BLOB NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY(file_id, file_revision, algorithm_version)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS comparison_results (
+                        result_id INTEGER PRIMARY KEY,
+                        comparison_id INTEGER NOT NULL UNIQUE
+                            REFERENCES comparison_jobs(comparison_id) ON DELETE CASCADE,
+                        file_id_low INTEGER NOT NULL REFERENCES audio_files(file_id) ON DELETE CASCADE,
+                        file_id_high INTEGER NOT NULL REFERENCES audio_files(file_id) ON DELETE CASCADE,
+                        file_revision_low INTEGER NOT NULL,
+                        file_revision_high INTEGER NOT NULL,
+                        fingerprint_version TEXT NOT NULL,
+                        similarity_score REAL NOT NULL CHECK(similarity_score >= 0 AND similarity_score <= 1),
+                        coverage_low REAL NOT NULL CHECK(coverage_low >= 0 AND coverage_low <= 1),
+                        coverage_high REAL NOT NULL CHECK(coverage_high >= 0 AND coverage_high <= 1),
+                        matched_landmarks INTEGER NOT NULL CHECK(matched_landmarks >= 0),
+                        alignment_offset_seconds REAL NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comparison_results_score "
+                    "ON comparison_results(similarity_score DESC, created_at DESC)"
+                )
+                connection.execute("PRAGMA user_version = 4")
         finally:
             connection.close()
 
@@ -222,10 +269,14 @@ class AudioIndexStore:
             connection.close()
 
     @staticmethod
-    def comparison_version(settings: Mapping[str, Any]) -> str:
-        """Make candidate reservations distinct when duration-filter settings change."""
+    def comparison_version(
+        settings: Mapping[str, Any],
+        fingerprint_version: str = "spectral-landmark-exp1",
+    ) -> str:
+        """Make reservations distinct when the filter or fingerprint changes."""
         values = {
-            "candidate": 1,
+            "candidate": 2,
+            "fingerprint_version": str(fingerprint_version),
             "use_percent": bool(settings.get("use_percent", False)),
             "max_percent": float(settings.get("max_percent", 0.0)),
             "use_seconds": bool(settings.get("use_seconds", False)),
@@ -249,6 +300,7 @@ class AudioIndexStore:
         cancel_event: Event | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
         checkpoint_callback: Callable[[], bool] | None = None,
+        fingerprint_version: str = "spectral-landmark-exp1",
     ) -> tuple[int, int, bool]:
         """Stream duration-qualified candidate pairs into SQLite with unique keys.
 
@@ -266,7 +318,7 @@ class AudioIndexStore:
         inserted = 0
         considered = 0
         pending: list[tuple[int, int, int, int, str]] = []
-        version = self.comparison_version(duration_settings)
+        version = self.comparison_version(duration_settings, fingerprint_version)
 
         def flush() -> None:
             nonlocal inserted
@@ -335,6 +387,324 @@ class AudioIndexStore:
                 progress_callback(considered, inserted)
             cancelled = bool(cancel_event is not None and cancel_event.is_set())
             return inserted, considered, cancelled
+        finally:
+            connection.close()
+
+
+
+    @staticmethod
+    def _populate_scan_scope(connection: sqlite3.Connection, file_ids: Sequence[int]) -> int:
+        """Create a temporary scope table so large file-ID sets avoid SQL limits."""
+        connection.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS current_scan_file_ids (file_id INTEGER PRIMARY KEY)"
+        )
+        connection.execute("DELETE FROM current_scan_file_ids")
+        values = sorted({int(value) for value in file_ids if int(value) > 0})
+        connection.executemany(
+            "INSERT OR IGNORE INTO current_scan_file_ids(file_id) VALUES (?)",
+            ((value,) for value in values),
+        )
+        return len(values)
+
+    def list_pending_fingerprint_files(
+        self,
+        file_ids: Sequence[int],
+        *,
+        candidate_version: str,
+        fingerprint_version: str,
+    ) -> list[dict[str, Any]]:
+        """Return distinct current file revisions missing a fingerprint cache."""
+        if not file_ids:
+            return []
+        connection = self._connect()
+        try:
+            self._populate_scan_scope(connection, file_ids)
+            rows = connection.execute(
+                """
+                SELECT DISTINCT f.file_id, f.file_revision, f.path, f.duration_seconds
+                FROM comparison_jobs j
+                JOIN current_scan_file_ids scope_low
+                    ON scope_low.file_id = j.file_id_low
+                JOIN current_scan_file_ids scope_high
+                    ON scope_high.file_id = j.file_id_high
+                JOIN audio_files f
+                    ON f.file_id = j.file_id_low
+                    AND f.file_revision = j.file_revision_low
+                LEFT JOIN audio_fingerprints fp
+                    ON fp.file_id = f.file_id
+                    AND fp.file_revision = f.file_revision
+                    AND fp.algorithm_version = ?
+                WHERE j.state = 'pending'
+                    AND j.algorithm_version = ?
+                    AND fp.file_id IS NULL
+                UNION
+                SELECT DISTINCT f.file_id, f.file_revision, f.path, f.duration_seconds
+                FROM comparison_jobs j
+                JOIN current_scan_file_ids scope_low
+                    ON scope_low.file_id = j.file_id_low
+                JOIN current_scan_file_ids scope_high
+                    ON scope_high.file_id = j.file_id_high
+                JOIN audio_files f
+                    ON f.file_id = j.file_id_high
+                    AND f.file_revision = j.file_revision_high
+                LEFT JOIN audio_fingerprints fp
+                    ON fp.file_id = f.file_id
+                    AND fp.file_revision = f.file_revision
+                    AND fp.algorithm_version = ?
+                WHERE j.state = 'pending'
+                    AND j.algorithm_version = ?
+                    AND fp.file_id IS NULL
+                ORDER BY file_id
+                """,
+                (
+                    fingerprint_version, candidate_version,
+                    fingerprint_version, candidate_version,
+                ),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            connection.close()
+
+    def iter_pending_comparison_jobs(
+        self,
+        file_ids: Sequence[int],
+        *,
+        candidate_version: str,
+        batch_size: int = 128,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream pending pairs for this scan scope using bounded fetch batches."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least one")
+        if not file_ids:
+            return
+        connection = self._connect()
+        try:
+            self._populate_scan_scope(connection, file_ids)
+            cursor = connection.execute(
+                """
+                SELECT
+                    j.comparison_id,
+                    j.file_id_low, j.file_id_high,
+                    j.file_revision_low, j.file_revision_high,
+                    j.algorithm_version,
+                    low.path AS path_low, low.name AS name_low,
+                    high.path AS path_high, high.name AS name_high
+                FROM comparison_jobs j
+                JOIN current_scan_file_ids scope_low
+                    ON scope_low.file_id = j.file_id_low
+                JOIN current_scan_file_ids scope_high
+                    ON scope_high.file_id = j.file_id_high
+                JOIN audio_files low
+                    ON low.file_id = j.file_id_low
+                    AND low.file_revision = j.file_revision_low
+                JOIN audio_files high
+                    ON high.file_id = j.file_id_high
+                    AND high.file_revision = j.file_revision_high
+                WHERE j.state = 'pending'
+                    AND j.algorithm_version = ?
+                ORDER BY j.comparison_id
+                """,
+                (candidate_version,),
+            )
+            while True:
+                rows = cursor.fetchmany(batch_size)
+                if not rows:
+                    break
+                for row in rows:
+                    yield dict(row)
+        finally:
+            connection.close()
+
+    def save_fingerprint(
+        self,
+        *,
+        file_id: int,
+        file_revision: int,
+        algorithm_version: str,
+        frame_count: int,
+        sample_rate: int,
+        hop_size: int,
+        landmark_count: int,
+        payload: bytes,
+    ) -> None:
+        """Compress and persist one versioned fingerprint."""
+        compressed = zlib.compress(bytes(payload), level=6)
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT INTO audio_fingerprints (
+                        file_id, file_revision, algorithm_version,
+                        frame_count, sample_rate, hop_size,
+                        landmark_count, compressed_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_id, file_revision, algorithm_version) DO UPDATE SET
+                        frame_count = excluded.frame_count,
+                        sample_rate = excluded.sample_rate,
+                        hop_size = excluded.hop_size,
+                        landmark_count = excluded.landmark_count,
+                        compressed_payload = excluded.compressed_payload,
+                        created_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        int(file_id), int(file_revision), str(algorithm_version),
+                        int(frame_count), int(sample_rate), int(hop_size),
+                        int(landmark_count), sqlite3.Binary(compressed),
+                    ),
+                )
+        finally:
+            connection.close()
+
+    def load_fingerprint(
+        self,
+        *,
+        file_id: int,
+        file_revision: int,
+        algorithm_version: str,
+    ) -> dict[str, Any] | None:
+        """Load and decompress a fingerprint for the exact file revision."""
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                """
+                SELECT frame_count, sample_rate, hop_size, landmark_count,
+                    compressed_payload
+                FROM audio_fingerprints
+                WHERE file_id = ? AND file_revision = ? AND algorithm_version = ?
+                """,
+                (int(file_id), int(file_revision), str(algorithm_version)),
+            ).fetchone()
+            if row is None:
+                return None
+            payload = zlib.decompress(bytes(row["compressed_payload"]))
+            return {
+                "frame_count": int(row["frame_count"]),
+                "sample_rate": int(row["sample_rate"]),
+                "hop_size": int(row["hop_size"]),
+                "landmark_count": int(row["landmark_count"]),
+                "payload": payload,
+            }
+        finally:
+            connection.close()
+
+    def save_comparison_result(
+        self,
+        *,
+        comparison_id: int,
+        file_id_low: int,
+        file_id_high: int,
+        file_revision_low: int,
+        file_revision_high: int,
+        fingerprint_version: str,
+        similarity_score: float,
+        coverage_low: float,
+        coverage_high: float,
+        matched_landmarks: int,
+        alignment_offset_seconds: float,
+    ) -> None:
+        """Persist one experimental score and mark its reservation completed."""
+        values = (
+            float(similarity_score), float(coverage_low), float(coverage_high),
+            float(alignment_offset_seconds),
+        )
+        if any(not math.isfinite(value) for value in values):
+            raise ValueError("Comparison result contains a non-finite number")
+        if not 0 <= values[0] <= 1 or not 0 <= values[1] <= 1 or not 0 <= values[2] <= 1:
+            raise ValueError("Comparison score and coverage must be within 0..1")
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT INTO comparison_results (
+                        comparison_id, file_id_low, file_id_high,
+                        file_revision_low, file_revision_high, fingerprint_version,
+                        similarity_score, coverage_low, coverage_high,
+                        matched_landmarks, alignment_offset_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(comparison_id) DO UPDATE SET
+                        file_id_low = excluded.file_id_low,
+                        file_id_high = excluded.file_id_high,
+                        file_revision_low = excluded.file_revision_low,
+                        file_revision_high = excluded.file_revision_high,
+                        fingerprint_version = excluded.fingerprint_version,
+                        similarity_score = excluded.similarity_score,
+                        coverage_low = excluded.coverage_low,
+                        coverage_high = excluded.coverage_high,
+                        matched_landmarks = excluded.matched_landmarks,
+                        alignment_offset_seconds = excluded.alignment_offset_seconds,
+                        created_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        int(comparison_id), int(file_id_low), int(file_id_high),
+                        int(file_revision_low), int(file_revision_high),
+                        str(fingerprint_version), values[0], values[1], values[2],
+                        max(0, int(matched_landmarks)), values[3],
+                    ),
+                )
+                connection.execute(
+                    """
+                    UPDATE comparison_jobs
+                    SET state = 'completed', error_message = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE comparison_id = ?
+                    """,
+                    (int(comparison_id),),
+                )
+        finally:
+            connection.close()
+
+    def fail_comparison_job(self, comparison_id: int, error_message: str) -> None:
+        """Mark one comparison reservation failed without failing other pairs."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE comparison_jobs
+                    SET state = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE comparison_id = ? AND state = 'pending'
+                    """,
+                    (str(error_message)[:2000], int(comparison_id)),
+                )
+        finally:
+            connection.close()
+
+    def list_comparison_results(self, limit: int = 2000) -> list[dict[str, Any]]:
+        """Return recent high-overlap rows for the virtualized Results table."""
+        maximum = min(10000, max(1, int(limit)))
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """
+                SELECT
+                    r.comparison_id, r.similarity_score,
+                    r.coverage_low, r.coverage_high,
+                    r.matched_landmarks, r.alignment_offset_seconds,
+                    r.fingerprint_version,
+                    low.name AS name_low, low.path AS path_low,
+                    high.name AS name_high, high.path AS path_high
+                FROM comparison_results r
+                JOIN audio_files low ON low.file_id = r.file_id_low
+                JOIN audio_files high ON high.file_id = r.file_id_high
+                ORDER BY r.similarity_score DESC, r.matched_landmarks DESC,
+                    r.created_at DESC
+                LIMIT ?
+                """,
+                (maximum,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            connection.close()
+
+    def count_comparison_results(self) -> int:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM comparison_results"
+            ).fetchone()
+            return int(row["total"])
         finally:
             connection.close()
 
