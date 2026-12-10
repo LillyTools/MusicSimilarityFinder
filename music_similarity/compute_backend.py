@@ -1,86 +1,193 @@
-"""Lazy optional NVIDIA CUDA backend for the STFT FFT stage."""
+"""Optional NVIDIA CUDA and vendor-neutral OpenCL GPU FFT backends."""
 from __future__ import annotations
+
 import logging
 from typing import Any
+
 import numpy as np
+
 logger = logging.getLogger(__name__)
+
 
 class ComputeBackendError(RuntimeError):
     """An accelerator could not initialize or execute an operation."""
 
+
 def list_cuda_devices() -> tuple[list[dict[str, Any]], str]:
+    """Detect NVIDIA CUDA devices provided by an installed PyTorch CUDA build."""
     try:
         import torch
     except Exception as exc:
         return [], f"PyTorch CUDA package is not installed or could not load: {exc}"
     try:
         if not torch.cuda.is_available():
-            return [], "PyTorch is installed, but no usable NVIDIA CUDA device was detected."
+            return [], "No usable PyTorch CUDA device was detected."
         devices = []
         unsupported = []
+        hip_runtime = getattr(torch.version, "hip", None)
+        runtime_label = "ROCm" if hip_runtime else "CUDA"
         for index in range(torch.cuda.device_count()):
             props = torch.cuda.get_device_properties(index)
-            major = int(props.major)
-            minor = int(props.minor)
+            major = int(getattr(props, "major", 0) or 0)
+            minor = int(getattr(props, "minor", 0) or 0)
             name = str(props.name)
-            if major < 7 or (major == 7 and minor < 5):
+            if not hip_runtime and (major < 7 or (major == 7 and minor < 5)):
                 unsupported.append(f"{name} (SM {major}.{minor})")
                 continue
             devices.append({
                 "device": f"cuda:{index}",
                 "name": name,
-                "total_memory": int(props.total_memory),
-                "capability": f"{major}.{minor}",
+                "total_memory": int(getattr(props, "total_memory", 0) or 0),
+                "capability": f"SM {major}.{minor}" if major else runtime_label,
+                "backend": "rocm" if hip_runtime else "cuda",
+                "backend_name": "AMD ROCm" if hip_runtime else "NVIDIA CUDA",
             })
-        status = f"PyTorch {torch.__version__} · CUDA runtime {torch.version.cuda or 'unknown'}"
+        runtime_version = hip_runtime or torch.version.cuda or "unknown"
+        status = f"PyTorch {torch.__version__} · {runtime_label} runtime {runtime_version}"
         if unsupported:
-            status += "; unsupported pre-Turing GPU(s) skipped: " + ", ".join(unsupported)
+            status += "; unsupported pre-Turing NVIDIA GPU(s) skipped: " + ", ".join(unsupported)
         if not devices and unsupported:
-            status = "No supported GPU. PyTorch 2.15 CUDA 13.2 requires NVIDIA Turing (SM 7.5) or newer. Found: " + ", ".join(unsupported)
+            status = (
+                "No supported NVIDIA CUDA GPU. CUDA 13.2 requires Turing (SM 7.5) or newer. "
+                "Found: " + ", ".join(unsupported)
+            )
         return devices, status
     except Exception as exc:
-        logger.exception("CUDA device discovery failed")
-        return [], f"CUDA device discovery failed: {exc}"
+        logger.exception("PyTorch GPU device discovery failed")
+        return [], f"PyTorch GPU device discovery failed: {exc}"
+
+
+def list_opencl_devices() -> tuple[list[dict[str, Any]], str]:
+    """Detect vendor GPUs exposed through the installed OpenCL ICD."""
+    try:
+        import pyopencl as cl
+    except Exception as exc:
+        return [], f"PyOpenCL is not installed in this environment: {exc}"
+    devices: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        platforms = cl.get_platforms()
+    except Exception as exc:
+        return [], f"No usable OpenCL platform was found: {exc}"
+
+    for platform_index, platform in enumerate(platforms):
+        try:
+            platform_devices = platform.get_devices(device_type=cl.device_type.GPU)
+        except Exception as exc:
+            errors.append(f"{getattr(platform, 'name', 'OpenCL platform')}: {exc}")
+            continue
+        for device_index, device in enumerate(platform_devices):
+            try:
+                if not bool(getattr(device, "available", True)):
+                    continue
+                if not bool(getattr(device, "compiler_available", True)):
+                    continue
+                vendor = str(
+                    getattr(device, "vendor", "")
+                    or getattr(platform, "vendor", "")
+                ).strip()
+                vendor_lower = vendor.lower()
+                if "advanced micro" in vendor_lower or "amd" in vendor_lower or "ati" in vendor_lower:
+                    vendor_name = "AMD"
+                elif "nvidia" in vendor_lower:
+                    vendor_name = "NVIDIA"
+                elif "intel" in vendor_lower:
+                    vendor_name = "Intel"
+                else:
+                    vendor_name = vendor or "Other vendor"
+                devices.append({
+                    "device": f"opencl:{platform_index}:{device_index}",
+                    "name": str(getattr(device, "name", "OpenCL GPU")).strip(),
+                    "vendor": vendor,
+                    "total_memory": int(getattr(device, "global_mem_size", 0) or 0),
+                    "capability": str(getattr(device, "version", "OpenCL")),
+                    "driver_version": str(getattr(device, "driver_version", "")),
+                    "backend": "opencl",
+                    "backend_name": f"{vendor_name} OpenCL",
+                })
+            except Exception as exc:
+                errors.append(
+                    f"Could not inspect a device on {getattr(platform, 'name', 'OpenCL platform')}: {exc}"
+                )
+
+    if devices:
+        vendors = sorted({str(item["backend_name"]) for item in devices})
+        status = f"OpenCL: {len(devices)} GPU(s) detected · {', '.join(vendors)}"
+        if errors:
+            status += f" · {len(errors)} device(s) skipped"
+        return devices, status
+    if errors:
+        return [], "OpenCL is installed, but no usable GPU was detected: " + "; ".join(errors)
+    return [], "No OpenCL GPU was detected. Check the GPU vendor driver and OpenCL ICD."
+
+
+def list_compute_devices() -> tuple[list[dict[str, Any]], str]:
+    """Return PyTorch CUDA/ROCm devices plus vendor-neutral OpenCL GPUs."""
+    torch_devices, torch_status = list_cuda_devices()
+    opencl_devices, opencl_status = list_opencl_devices()
+    devices = [*torch_devices, *opencl_devices]
+    if devices:
+        statuses = []
+        if torch_devices:
+            statuses.append(torch_status)
+        if opencl_devices:
+            statuses.append(opencl_status)
+        return devices, " · ".join(statuses)
+    return [], " | ".join((torch_status, opencl_status))
+
 
 def resolve_compute_device(settings: dict[str, Any]) -> str:
+    """Resolve CPU, NVIDIA CUDA, or vendor-neutral OpenCL execution."""
     mode = str(settings.get("mode", "auto")).lower()
     if mode == "cpu":
         return "cpu"
     if mode == "manual":
         mode = "cuda"
-    if mode not in ("auto", "cuda"):
+    if mode not in ("auto", "cuda", "opencl"):
         mode = "auto"
-    devices, status = list_cuda_devices()
-    available = {str(item["device"]) for item in devices}
+
+    devices, status = list_compute_devices()
+    if mode == "cuda":
+        candidates = [item for item in devices if item.get("backend") == "cuda"]
+    elif mode == "opencl":
+        candidates = [item for item in devices if item.get("backend") == "opencl"]
+    else:
+        candidates = devices
+
+    available = {str(item["device"]) for item in candidates}
     selected = settings.get("selected_devices", [])
     requested = str(selected[0]) if isinstance(selected, list) and selected else ""
-    if mode == "auto":
-        if requested in available:
-            return requested
-        return str(devices[0]["device"]) if devices else "cpu"
-    if requested and requested in available:
+    if requested in available:
         return requested
-    if not requested and devices:
-        return str(devices[0]["device"])
-    reason = status + (f" Requested device {requested!r} is not available." if requested else "")
+    if candidates:
+        # list_cuda_devices() is first, so a native NVIDIA backend wins when
+        # installed; AMD and other vendors use OpenCL when available.
+        return str(candidates[0]["device"])
+
+    reason = status
+    if requested:
+        reason += f" Requested device {requested!r} is not available."
+    backend_name = "NVIDIA CUDA" if mode == "cuda" else "OpenCL" if mode == "opencl" else "GPU"
     if bool(settings.get("allow_cpu_fallback", True)):
-        logger.warning("CUDA was requested but unavailable; using CPU: %s", reason)
+        logger.warning("%s was requested but unavailable; using CPU: %s", backend_name, reason)
         return "cpu"
     raise RuntimeError(
-        "NVIDIA CUDA was requested, but no usable selected device is available. "
+        f"{backend_name} was requested, but no compatible GPU is available. "
         + reason
-        + " Install the optional CUDA backend with install_gpu.bat, update the NVIDIA driver, "
-        "or enable CPU fallback in Settings."
+        + " Install install_gpu.bat for NVIDIA CUDA or install_opencl.bat for "
+        "vendor-neutral AMD/NVIDIA OpenCL support, or enable CPU fallback in Settings."
     )
 
+
 class CudaFftBackend:
-    """Compute batched STFT magnitudes on one CUDA device using PyTorch."""
+    """Compute batched STFT magnitudes on a PyTorch CUDA/ROCm device."""
+
     def __init__(self, device: str, max_memory_mb: int = 0) -> None:
         try:
             import torch
         except Exception as exc:
             raise ComputeBackendError(
-                "PyTorch CUDA is unavailable. Run install_gpu.bat and restart the app."
+                "The optional PyTorch GPU backend is unavailable. Run the vendor-specific installer."
             ) from exc
         self.torch = torch
         self.device = str(device)
@@ -91,38 +198,40 @@ class CudaFftBackend:
             self.torch_device = torch.device(self.device)
             props = torch.cuda.get_device_properties(self.device_index)
             free_bytes, total_bytes = torch.cuda.mem_get_info(self.device_index)
-            reserve_bytes = min(512 * 1024 * 1024, max(128 * 1024 * 1024, int(total_bytes) // 8))
+            reserve_bytes = min(
+                512 * 1024 * 1024,
+                max(128 * 1024 * 1024, int(total_bytes) // 8),
+            )
             usable_bytes = max(0, int(free_bytes) - reserve_bytes)
             if max_memory_mb > 0:
                 usable_bytes = min(usable_bytes, int(max_memory_mb) * 1024 * 1024)
             if usable_bytes < 32 * 1024 * 1024:
-                raise RuntimeError(f"Not enough free VRAM ({free_bytes / (1024 * 1024):.0f} MiB available).")
+                raise RuntimeError(
+                    f"Not enough free GPU memory ({free_bytes / (1024 * 1024):.0f} MiB available)."
+                )
             fraction = min(0.90, max(0.05, usable_bytes / max(1, int(total_bytes))))
             try:
                 torch.cuda.set_per_process_memory_fraction(fraction, self.device_index)
             except Exception as exc:
-                logger.debug("Could not set CUDA allocator fraction: %s", exc)
+                logger.debug("Could not set GPU allocator memory fraction: %s", exc)
             try:
                 torch.set_num_threads(1)
             except Exception:
                 pass
-            self.window_cache: dict[tuple[int, str], Any] = {}
             self.device_name = str(props.name)
         except Exception as exc:
-            raise ComputeBackendError(f"Could not initialize CUDA device {self.device}: {exc}") from exc
+            raise ComputeBackendError(
+                f"Could not initialize GPU {self.device}: {exc}"
+            ) from exc
 
     def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
         try:
             frames = np.ascontiguousarray(frame_batch, dtype=np.float32)
-            key = (int(window.size), self.device)
-            window_tensor = self.window_cache.get(key)
-            if window_tensor is None:
-                window_tensor = self.torch.as_tensor(
-                    np.asarray(window, dtype=np.float32),
-                    dtype=self.torch.float32,
-                    device=self.torch_device,
-                )
-                self.window_cache[key] = window_tensor
+            window_tensor = self.torch.as_tensor(
+                np.asarray(window, dtype=np.float32),
+                dtype=self.torch.float32,
+                device=self.torch_device,
+            )
             tensor = self.torch.from_numpy(frames).to(
                 device=self.torch_device,
                 dtype=self.torch.float32,
@@ -130,4 +239,69 @@ class CudaFftBackend:
             result = self.torch.abs(self.torch.fft.rfft(tensor * window_tensor, dim=1))
             return result.to(device="cpu").numpy()
         except Exception as exc:
-            raise ComputeBackendError(f"CUDA FFT failed on {self.device}: {exc}") from exc
+            raise ComputeBackendError(
+                f"GPU FFT failed on {self.device}: {exc}"
+            ) from exc
+
+
+class OpenClFftBackend:
+    """Compute batched real FFTs on AMD/NVIDIA GPUs through PyOpenCL + VkFFT."""
+
+    def __init__(self, device: str, max_memory_mb: int = 0) -> None:
+        try:
+            import pyopencl as cl
+            import pyopencl.array as cl_array
+            from pyvkfft.fft import rfftn
+        except Exception as exc:
+            raise ComputeBackendError(
+                "The OpenCL FFT packages are unavailable. Run install_opencl.bat and restart."
+            ) from exc
+        self.cl_array = cl_array
+        self.rfftn = rfftn
+        self.device_id = str(device)
+        try:
+            parts = self.device_id.split(":")
+            if len(parts) != 3 or parts[0] != "opencl":
+                raise ValueError(f"Invalid OpenCL device id: {self.device_id}")
+            platform_index, device_index = int(parts[1]), int(parts[2])
+            platform = cl.get_platforms()[platform_index]
+            devices = platform.get_devices(device_type=cl.device_type.GPU)
+            self.device = devices[device_index]
+            if not bool(getattr(self.device, "available", True)):
+                raise RuntimeError("The OpenCL device is not available.")
+            self.context = cl.Context(devices=[self.device])
+            self.queue = cl.CommandQueue(self.context)
+            self.device_name = str(self.device.name)
+            self.max_memory_mb = max(0, int(max_memory_mb))
+            total_memory = int(getattr(self.device, "global_mem_size", 0) or 0)
+            if self.max_memory_mb and total_memory and self.max_memory_mb * 1024 * 1024 > total_memory:
+                logger.warning(
+                    "Configured memory limit exceeds reported OpenCL device memory; "
+                    "the FFT batch remains bounded by the application."
+                )
+        except Exception as exc:
+            raise ComputeBackendError(
+                f"Could not initialize OpenCL GPU {self.device_id}: {exc}"
+            ) from exc
+
+    def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
+        try:
+            frames = np.ascontiguousarray(
+                np.asarray(frame_batch, dtype=np.float32)
+                * np.asarray(window, dtype=np.float32)[None, :],
+                dtype=np.float32,
+            )
+            device_frames = self.cl_array.to_device(self.queue, frames)
+            transformed = self.rfftn(
+                device_frames,
+                ndim=1,
+                norm=1,
+                cl_queue=self.queue,
+            )
+            self.queue.finish()
+            spectrum = transformed.get(queue=self.queue)
+            return np.abs(spectrum).astype(np.float32, copy=False)
+        except Exception as exc:
+            raise ComputeBackendError(
+                f"OpenCL FFT failed on {self.device_id}: {exc}"
+            ) from exc
