@@ -777,3 +777,8 @@ MusicSimilarityFinder/
 - Qt Multimedia의 QMediaPlayer/QAudioOutput을 사용한다. Qt Multimedia는 PySide6-Addons에 포함되므로 requirements에 PySide6-Addons를 추가했다. API 문서: https://doc.qt.io/qtforpython-6/PySide6/QtMultimedia/QMediaPlayer.html
 - 플레이어는 재생 버튼을 처음 누를 때 생성한다. 일시정지/재개, 정지, 재생 위치 탐색을 제공한다. 파일이 없거나 Qt backend가 열지 못하면 상태 표시줄과 분석 로그에 오류를 남긴다.
 - backend/codec 지원은 OS와 배포 패키지에 따라 다를 수 있다. CI는 컨트롤/선택 상태를 검사하지만 실제 장치의 음성 출력 및 모든 코덱 호환성은 Windows에서 별도 확인해야 한다.
+
+
+### A/B 재생 테스트 범위
+
+CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨트롤 레이아웃을 확인한다. CI 러너는 실제 오디오 장치 출력을 검증하지 않으며, 파일 누락 시 Qt Multimedia backend를 불필요하게 초기화하지 않는 동작을 테스트한다.

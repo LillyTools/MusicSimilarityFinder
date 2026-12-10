@@ -47,9 +47,11 @@ class UiSmokeTests(unittest.TestCase):
             self.assertGreater(window.files_view.columnWidth(2), 0)
             self.assertGreater(window.files_view.columnWidth(3), 0)
             self.assertEqual(window.files_model.headers()[2], "Format")
-            self.assertTrue(window.play_a_button.isVisible())
-            self.assertTrue(window.play_b_button.isVisible())
-            self.assertTrue(window.playback_position_slider.isVisible())
+            # The Results tab is not the initial tab; controls must be created
+            # and not explicitly hidden even while their parent tab is inactive.
+            self.assertFalse(window.play_a_button.isHidden())
+            self.assertFalse(window.play_b_button.isHidden())
+            self.assertFalse(window.playback_position_slider.isHidden())
             self.assertIsNone(window.media_player, "Qt Multimedia player should initialize only when playback is requested")
             self.assertEqual(len(window.findChildren(QToolBar)), 1)
             toolbar_texts = [
