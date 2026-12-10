@@ -83,6 +83,20 @@ def iter_audio_blocks(
             "from the project folder, then restart Music Similarity Finder."
         ) from exc
 
+    if metrics is not None:
+        for key in (
+            "decoder_demux_seconds",
+            "decoder_packet_decode_seconds",
+            "decoder_resample_seconds",
+            "decoder_buffer_seconds",
+            "decoder_packets",
+            "decoder_frames",
+            "decoder_samples",
+            "decoder_blocks",
+            "decoder_invalid_packets",
+        ):
+            metrics.setdefault(key, 0)
+
     max_samples = max(1, int(round(sample_rate * block_seconds)))
     block_bytes = max_samples * np.dtype(np.float32).itemsize
     block_index = 0
