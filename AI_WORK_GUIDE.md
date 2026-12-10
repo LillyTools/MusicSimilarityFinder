@@ -978,12 +978,12 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 
 ### 다음 구현 우선순위
 
-1. 현재 파일 검색 UI와 설정을 실제 Windows 환경에서 실행 검증한다.
-2. 오디오 디코더 후보(PyAV/FFmpeg)를 검증하고 파일별 재생시간/스트림 정보를 읽는다.
-3. 스트리밍 디코딩 및 RAM 예산 제어를 구현한다.
-4. 동일 녹음 양성/다른 녹음 음성 데이터셋을 마련하고 CPU 오디오 지문 후보를 비교한다.
-5. 재생시간 필터, canonical pair key, SQLite UNIQUE 비교 큐를 구현한다.
-6. 정밀 비교와 그룹 생성, 검토 UI를 구현한다.
+1. 실제 Windows에서 폴더 탭 오른쪽 파일 표 표시와 PyAV 디코더를 확인한다.
+2. 동일 녹음 양성/다른 녹음 음성 데이터셋을 마련하고 CPU 오디오 지문 후보를 검증한다.
+3. SQLite 파일 인덱스와 버전이 포함된 오디오 특징 캐시를 구현한다.
+4. 현재 구현한 bounded queue와 MemoryBudget을 GUI 분석 작업자에 연결하고 일시정지/재개/취소 및 실패 복구를 통합한다.
+5. 재생시간 후보 필터, canonical pair key, SQLite UNIQUE 비교 예약 큐를 구현한다.
+6. 정밀 비교, 전체 녹음 coverage 검증, 그룹 생성 및 검토 UI를 구현한다.
 7. CPU 병렬 처리 최적화 후 GPU/멀티 GPU를 단계적으로 연결한다.
 
 새 AI는 오디오 지문 알고리즘이나 GPU 백엔드를 검증 없이 구현 완료로 간주하지 않는다. 실제 Windows 실행 및 장치 검증 여부를 보고한다.
@@ -1007,6 +1007,16 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - `music_similarity/audio_decoder.py`는 PyAV/FFmpeg를 사용해 오디오 스트림을 점진적으로 디코딩하고 mono float32 블록을 yield한다.
 - 전체 PCM을 누적하지 않는다. 프레임 단위 결과를 설정한 최대 블록 크기로 나누며, 프레임이 더 작으면 작은 블록을 그대로 반환한다.
 - 기본 리샘플링은 22,050 Hz이며, `block_seconds`는 초 단위 상한이다.
-- 이 모듈은 아직 UI 작업 큐, 파일 메타데이터 DB, RAM 예산 예약/회수와 연결되지 않았다.
+- 이 모듈은 선택적으로 MemoryBudget을 받아 디코딩 프레임 및 반환 블록의 RAM 예약을 수행한다. 소비자는 각 AudioBlock을 처리한 뒤 release() 또는 with 문으로 해제한다.
+- GUI 작업 큐와 파일 메타데이터 DB에는 아직 연결되지 않았으며, FFmpeg/PyAV 내부 네이티브 버퍼 사용량을 완전히 제한하는 것은 아니다.
 - 이 단계는 디코더 기반일 뿐, fingerprint 알고리즘의 유사도/정확도를 주장하지 않는다.
-- 다음 단계는 실제 RAM 예산 관리자와 bounded queue를 구현하고, 생성 WAV 및 다양한 코덱 fixture에서 블록 크기/연속성/오류 격리를 테스트하는 것이다.
+
+
+## 20. RAM 예산과 bounded queue 구현 계약
+
+- `music_similarity/memory_budget.py`: Windows GlobalMemoryStatusEx 또는 POSIX sysconf를 통해 가용 RAM을 감지한다. 자동 예산은 가용 RAM의 일부만 사용하고 여유분을 남기며, 직접 지정은 MB 단위 입력을 바이트로 변환한다.
+- MemoryBudget은 모든 동시 작업자가 공유하는 단일 예산이다. reserve는 RAM이 확보될 때까지 대기하고 timeout/cancel_event를 지원한다. 요청 하나가 전체 한도보다 크면 기다리지 않고 MemoryBudgetExceeded를 발생시킨다.
+- MemoryReservation은 idempotent release와 context manager를 지원한다. 소비자가 데이터를 더 이상 사용하지 않는 시점에 해제해야 한다.
+- `music_similarity/bounded_queue.py`: 유한 용량의 thread-safe 큐다. put은 큐가 가득 차면 back-pressure로 대기한다. close는 새 입력을 막되 이미 들어간 작업은 기본적으로 drain한다. 폐기 옵션을 쓸 때는 미처리 작업 수를 함께 조정한다.
+- 오디오 디코더는 선택적 MemoryBudget 연결을 지원한다. 출력 AudioBlock은 소비 후 명시적으로 release해야 한다. 네이티브 디코더 내부 메모리는 이 예약 계층이 직접 계측/제어하지 않는다.
+- 현재 모듈과 WAV fixture 단위 테스트는 구현되었지만 GUI의 일시정지/재개/중지, 다중 작업자, DB writer와 통합된 분석 파이프라인은 아직 구현되지 않았다.

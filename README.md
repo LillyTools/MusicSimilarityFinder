@@ -656,10 +656,10 @@ py -3.12 -m venv .venv
 
 ### 아직 구현되지 않은 기능
 
-현재는 첫 실행 가능한 기반과 재생시간 메타데이터 인덱싱 단계다. 아래 기능은 아직 전체 분석 파이프라인에 연결되지 않았다.
+현재는 폴더 검색/메타데이터 인덱싱과 독립형 스트리밍 디코더·RAM 예약·제한 큐 기반까지 구현되어 있다. 다음 항목들은 아직 전체 분석 파이프라인에 연결되지 않았다.
 
-- 오디오 PCM 디코딩 및 특징 추출 (현재는 Mutagen 메타데이터 기반 재생시간 확인만 구현)
-- RAM 예산에 따른 스트리밍 오디오 디코딩
+- GUI 분석 작업자에 스트리밍 디코더, RAM 예산 관리자 및 bounded queue 연결
+- 오디오 특징 추출/지문 및 동일 녹음 정확도 검증
 - 오디오 지문 추출 및 정확도 검증
 - 재생시간 %/초 AND/OR 필터 함수 및 메모리 효율적인 후보 쌍 생성기 (GUI 분석 파이프라인에는 아직 미연결)
 - A-B/B-A 중복 방지 비교 작업 큐 및 SQLite 비교 캐시
@@ -681,6 +681,9 @@ MusicSimilarityFinder/
 ├─ requirements.txt
 ├─ music_similarity/
 │  ├─ __init__.py
+│  ├─ audio_decoder.py
+│  ├─ memory_budget.py
+│  ├─ bounded_queue.py
 │  ├─ settings.py
 │  ├─ logging_setup.py
 │  ├─ models.py
@@ -717,3 +720,12 @@ MusicSimilarityFinder/
 - 오디오 특징 추출/지문, 특징 캐시, SQLite 비교 예약, 후보 점수 및 그룹 생성은 미구현이다.
 - 재생 UI, A/B 비교, 파형/스펙트로그램 시각화도 미구현이다.
 - PyAV 설치/디코딩 호환성은 CI의 생성 WAV 테스트로 확인하며, 실제 사용자 PC의 모든 코덱/손상 파일에 대한 검증을 의미하지 않는다.
+
+
+## 20. RAM 예산 및 제한 작업 큐
+
+- `music_similarity/memory_budget.py`는 Windows 및 POSIX에서 사용 가능한 물리 RAM을 확인하고, 자동 모드에서는 여유 메모리를 남긴 보수적 전체 파이프라인 예산을 계산한다. 직접 지정 모드는 설정한 MB를 사용한다.
+- `MemoryBudget.reserve()`는 예산이 모자라면 메모리가 반환될 때까지 기다리며, 요청 하나가 전체 한도를 넘으면 즉시 오류를 낸다. 예약 객체는 `release()` 또는 `with`로 해제하며 중복 해제는 안전하다.
+- `music_similarity/bounded_queue.py`는 고정 용량 작업 큐다. 큐가 꽉 차면 생산자가 대기하고, 종료 시에는 남은 작업을 비우거나 명시적으로 폐기할 수 있다.
+- `audio_decoder.py`는 선택적으로 MemoryBudget을 받아 디코딩 프레임과 출력 블록의 예약을 관리한다. 블록 소비자는 처리가 끝나면 `with block:` 또는 `block.release()`로 출력 버퍼 예약을 반환해야 한다.
+- 메모리 관리자/큐/디코더는 단위 테스트로 검증되지만, 아직 GUI 분석 작업자와 실제 후보 비교 파이프라인에는 연결되지 않았다. FFmpeg/PyAV 내부 네이티브 버퍼의 실제 RAM까지 완전히 강제 제한하는 기능으로 과장하지 않는다.
