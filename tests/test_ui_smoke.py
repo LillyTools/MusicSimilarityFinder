@@ -10,6 +10,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QToolBar
 
 from music_similarity.i18n import resolve_language, tr
@@ -22,6 +23,11 @@ class UiSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_program_icon_resource_is_loadable(self):
+        icon_path = Path(__file__).resolve().parents[1] / "assets" / "music-similarity-finder.svg"
+        self.assertTrue(icon_path.is_file())
+        self.assertFalse(QIcon(str(icon_path)).isNull())
 
     def test_language_fallback_and_translation(self):
         self.assertEqual(resolve_language("ko"), "ko")
