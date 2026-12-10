@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing as mp
+import os
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Condition, Event, Thread
 from typing import Any, Iterator
@@ -25,6 +28,104 @@ logger = logging.getLogger(__name__)
 
 
 _DECODE_QUEUE_BLOCKS = 2
+_AUTO_CPU_WORKER_LIMIT = 8
+_MIN_RAM_PER_WORKER_BYTES = 64 * 1024 * 1024
+_PROCESS_CANCEL_EVENT = None
+
+
+def _available_cpu_count() -> int:
+    """Return CPUs available to this process, respecting affinity/container limits."""
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    count = process_cpu_count() if callable(process_cpu_count) else None
+    if not count:
+        try:
+            count = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            count = os.cpu_count()
+    return max(1, int(count or 1))
+
+
+def resolve_cpu_worker_count(
+    parallel_settings: dict[str, Any],
+    memory_budget_bytes: int,
+    *,
+    cpu_count: int | None = None,
+) -> int:
+    """Resolve the effective file-process count from CPU, I/O and RAM limits."""
+    if not bool(parallel_settings.get("enabled", True)):
+        return 1
+    available = max(1, int(cpu_count or _available_cpu_count()))
+
+    def requested_count(value: Any, automatic: int) -> int:
+        if value == "auto" or value is None:
+            return automatic
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            return automatic
+
+    cpu_requested = requested_count(
+        parallel_settings.get("cpu_workers", "auto"),
+        min(available, _AUTO_CPU_WORKER_LIMIT),
+    )
+    io_requested = requested_count(
+        parallel_settings.get("io_workers", "auto"),
+        min(available, _AUTO_CPU_WORKER_LIMIT),
+    )
+    ram_limit = max(1, int(memory_budget_bytes) // _MIN_RAM_PER_WORKER_BYTES)
+    return max(1, min(available, cpu_requested, io_requested, ram_limit))
+
+
+def _initialize_fingerprint_process(cancel_event) -> None:
+    """Install the shared cancellation event in a spawned analysis process."""
+    global _PROCESS_CANCEL_EVENT
+    _PROCESS_CANCEL_EVENT = cancel_event
+
+
+def _fingerprint_file_task(
+    record: dict[str, Any],
+    block_seconds: float,
+    memory_budget_bytes: int,
+    cancel_event=None,
+) -> dict[str, Any]:
+    """Decode and fingerprint one file in an isolated worker process/thread."""
+    event = cancel_event if cancel_event is not None else _PROCESS_CANCEL_EVENT
+    if event is None:
+        event = Event()
+    file_id = int(record["file_id"])
+    file_revision = int(record["file_revision"])
+    if event.is_set():
+        return {"file_id": file_id, "file_revision": file_revision, "cancelled": True}
+    try:
+        budget = MemoryBudget(max(1, int(memory_budget_bytes)))
+        blocks = _iter_bounded_audio_blocks(
+            record["path"],
+            sample_rate=DEFAULT_SAMPLE_RATE,
+            block_seconds=float(block_seconds),
+            memory_budget=budget,
+            cancel_event=event,
+        )
+        fingerprint = extract_audio_fingerprint(
+            blocks,
+            sample_rate=DEFAULT_SAMPLE_RATE,
+            memory_budget=budget,
+            cancel_event=event,
+        )
+        if event.is_set():
+            return {"file_id": file_id, "file_revision": file_revision, "cancelled": True}
+        return {
+            "file_id": file_id,
+            "file_revision": file_revision,
+            "fingerprint": fingerprint,
+            "cancelled": False,
+        }
+    except Exception as exc:
+        return {
+            "file_id": file_id,
+            "file_revision": file_revision,
+            "error": f"{type(exc).__name__}: {exc}",
+            "cancelled": False,
+        }
 
 
 def _iter_bounded_audio_blocks(
@@ -169,6 +270,7 @@ class FingerprintComparisonWorker(QThread):
         file_ids: list[int],
         duration_settings: dict[str, Any],
         memory_settings: dict[str, Any],
+        parallel_settings: dict[str, Any] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -176,7 +278,9 @@ class FingerprintComparisonWorker(QThread):
         self.file_ids = list(file_ids)
         self.duration_settings = dict(duration_settings)
         self.memory_settings = dict(memory_settings)
+        self.parallel_settings = dict(parallel_settings or {})
         self._cancelled = Event()
+        self._process_cancel_event = None
         self._pause_condition = Condition()
         self._paused = False
 
@@ -191,6 +295,8 @@ class FingerprintComparisonWorker(QThread):
 
     def cancel(self) -> None:
         self._cancelled.set()
+        if self._process_cancel_event is not None:
+            self._process_cancel_event.set()
         self.resume()
 
     def _checkpoint(self) -> bool:
@@ -251,48 +357,141 @@ class FingerprintComparisonWorker(QThread):
             budget = MemoryBudget.from_settings(self.memory_settings)
             block_seconds = float(self.memory_settings.get("audio_block_seconds", 10.0))
             failed_files: dict[int, str] = {}
+            worker_count = resolve_cpu_worker_count(
+                self.parallel_settings,
+                budget.limit_bytes,
+            )
+            per_worker_budget = max(1, budget.limit_bytes // worker_count)
+            summary["cpu_workers"] = worker_count
+            logger.info(
+                "Fingerprint extraction workers: %d process(es), %.1f MiB RAM budget per worker",
+                worker_count,
+                per_worker_budget / (1024 * 1024),
+            )
+            self.progress.emit("workers", worker_count, worker_count)
 
-            for index, record in enumerate(files, start=1):
-                if not self._checkpoint():
-                    summary["cancelled"] = True
-                    break
+            if files:
+                # Use spawned processes for CPU-bound Python peak/landmark work.
+                # A single worker stays in this QThread to avoid process startup.
+                if worker_count > 1:
+                    process_context = mp.get_context("spawn")
+                    process_cancel_event = process_context.Event()
+                    self._process_cancel_event = process_cancel_event
+                    executor = ProcessPoolExecutor(
+                        max_workers=worker_count,
+                        mp_context=process_context,
+                        initializer=_initialize_fingerprint_process,
+                        initargs=(process_cancel_event,),
+                    )
+                    task_cancel_event = None
+                else:
+                    executor = ThreadPoolExecutor(
+                        max_workers=1,
+                        thread_name_prefix="fingerprint-file",
+                    )
+                    task_cancel_event = self._cancelled
+
+                pending = {}
+                next_file_index = 0
+                completed_files = 0
                 try:
-                    blocks = _iter_bounded_audio_blocks(
-                        record["path"],
-                        sample_rate=DEFAULT_SAMPLE_RATE,
-                        block_seconds=block_seconds,
-                        memory_budget=budget,
-                        cancel_event=self._cancelled,
-                    )
-                    fingerprint = extract_audio_fingerprint(
-                        blocks,
-                        sample_rate=DEFAULT_SAMPLE_RATE,
-                        memory_budget=budget,
-                        cancel_event=self._cancelled,
-                    )
+                    while next_file_index < len(files) or pending:
+                        while (
+                            next_file_index < len(files)
+                            and len(pending) < worker_count
+                            and not self._cancelled.is_set()
+                        ):
+                            if not self._checkpoint():
+                                break
+                            record = dict(files[next_file_index])
+                            if worker_count == 1:
+                                future = executor.submit(
+                                    _fingerprint_file_task,
+                                    record,
+                                    block_seconds,
+                                    per_worker_budget,
+                                    task_cancel_event,
+                                )
+                            else:
+                                future = executor.submit(
+                                    _fingerprint_file_task,
+                                    record,
+                                    block_seconds,
+                                    per_worker_budget,
+                                )
+                            pending[future] = record
+                            next_file_index += 1
+
+                        if not pending:
+                            if self._cancelled.is_set():
+                                summary["cancelled"] = True
+                                break
+                            if next_file_index < len(files):
+                                continue
+                            break
+
+                        done, _ = wait(
+                            pending,
+                            timeout=0.1,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for future in done:
+                            record = pending.pop(future)
+                            completed_files += 1
+                            try:
+                                outcome = future.result()
+                            except Exception as exc:
+                                outcome = {
+                                    "file_id": int(record["file_id"]),
+                                    "file_revision": int(record["file_revision"]),
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
+
+                            if outcome.get("cancelled") or self._cancelled.is_set():
+                                summary["cancelled"] = True
+                                continue
+                            if outcome.get("error"):
+                                file_id = int(record["file_id"])
+                                failed_files[file_id] = str(outcome["error"])
+                                summary["file_errors"] += 1
+                                logger.error(
+                                    "Fingerprint extraction failed for %s: %s",
+                                    record["path"],
+                                    outcome["error"],
+                                )
+                            else:
+                                fingerprint = outcome["fingerprint"]
+                                store.save_fingerprint(
+                                    file_id=int(record["file_id"]),
+                                    file_revision=int(record["file_revision"]),
+                                    algorithm_version=FINGERPRINT_VERSION,
+                                    frame_count=fingerprint.frame_count,
+                                    sample_rate=fingerprint.sample_rate,
+                                    hop_size=fingerprint.hop_size,
+                                    landmark_count=fingerprint.landmark_count,
+                                    payload=fingerprint.to_bytes(),
+                                )
+                                summary["files_fingerprinted"] += 1
+
+                            self.progress.emit(
+                                "fingerprint",
+                                summary["files_reused"] + completed_files,
+                                summary["files_total"],
+                            )
+                finally:
                     if self._cancelled.is_set():
-                        summary["cancelled"] = True
-                        break
-                    store.save_fingerprint(
-                        file_id=int(record["file_id"]),
-                        file_revision=int(record["file_revision"]),
-                        algorithm_version=FINGERPRINT_VERSION,
-                        frame_count=fingerprint.frame_count,
-                        sample_rate=fingerprint.sample_rate,
-                        hop_size=fingerprint.hop_size,
-                        landmark_count=fingerprint.landmark_count,
-                        payload=fingerprint.to_bytes(),
+                        if self._process_cancel_event is not None:
+                            self._process_cancel_event.set()
+                        for future in pending:
+                            future.cancel()
+                    executor.shutdown(
+                        wait=True,
+                        cancel_futures=self._cancelled.is_set(),
                     )
-                    summary["files_fingerprinted"] += 1
-                except Exception as exc:
-                    failed_files[int(record["file_id"])] = str(exc)
-                    summary["file_errors"] += 1
-                    logger.exception("Fingerprint extraction failed for %s", record["path"])
-                self.progress.emit(
-                    "fingerprint",
-                    summary["files_reused"] + index,
-                    summary["files_total"],
-                )
+                    self._process_cancel_event = None
+
+                if self._cancelled.is_set():
+                    summary["cancelled"] = True
 
             if not summary["cancelled"]:
                 summary["pairs_total"] = store.count_pending_comparison_jobs(

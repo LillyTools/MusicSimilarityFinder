@@ -1,6 +1,7 @@
 """Application entry point for Music Similarity Finder."""
 from __future__ import annotations
 
+import multiprocessing as mp
 import sys
 from importlib.util import find_spec
 from pathlib import Path
@@ -42,4 +43,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    mp.freeze_support()
     raise SystemExit(main())

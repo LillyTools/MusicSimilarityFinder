@@ -130,7 +130,7 @@ class SettingsDialog(QDialog):
         performance_page = QWidget()
         performance_layout = QVBoxLayout(performance_page)
         performance_group = QGroupBox(tr("parallel_group", language))
-        performance_group.setToolTip(tr("performance_not_connected", language))
+        performance_group.setToolTip(tr("parallel_group_tip", language))
         performance_form = QFormLayout(performance_group)
         self.parallel_enabled = QCheckBox(tr("parallel_enabled", language))
         self.parallel_enabled.setChecked(bool(settings["parallel"]["enabled"]))
@@ -157,7 +157,7 @@ class SettingsDialog(QDialog):
         performance_layout.addWidget(performance_group)
 
         memory_group = QGroupBox(tr("memory_group", language))
-        memory_group.setToolTip(tr("performance_not_connected", language))
+        memory_group.setToolTip(tr("memory_mode_tip", language))
         memory_form = QFormLayout(memory_group)
         self.memory_mode = QComboBox()
         self.memory_mode.addItem(tr("memory_auto", language), "auto")
@@ -185,7 +185,7 @@ class SettingsDialog(QDialog):
         memory_form.addRow(block_label, self.block_seconds)
         performance_layout.addWidget(memory_group)
 
-        performance_note = QLabel(tr("performance_not_connected", language))
+        performance_note = QLabel(tr("performance_current_status", language))
         performance_note.setWordWrap(True)
         performance_layout.addWidget(performance_note)
         performance_layout.addStretch(1)

@@ -945,6 +945,7 @@ class MainWindow(QMainWindow):
             sorted(self._scanned_file_ids),
             dict(self.settings.get("duration_filter", {})),
             dict(self.settings.get("memory", {})),
+            parallel_settings=dict(self.settings.get("parallel", {})),
             parent=self,
         )
         self.fingerprint_worker.progress.connect(self._on_fingerprint_progress)
@@ -1460,6 +1461,11 @@ class MainWindow(QMainWindow):
         self.play_pause_button.setEnabled(can_pause)
 
     def _on_fingerprint_progress(self, stage: str, processed: int, total: int) -> None:
+        if stage == "workers":
+            self.status_label.setText(
+                tr("fingerprint_workers_active", self.language, workers=processed)
+            )
+            return
         key = "fingerprint_progress" if stage == "fingerprint" else "comparison_progress"
         self.status_label.setText(
             tr(key, self.language, processed=processed, total=total)

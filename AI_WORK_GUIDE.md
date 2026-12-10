@@ -984,9 +984,9 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 1. 실제 Windows에서 폴더/결과 UI, PyAV 코덱 지원, SQLite 캐시, 중지/재개를 확인한다.
 2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다. Results 탭의 CSV export를 사용한다.
 3. `python -m music_similarity.validation <reviewed.csv>`로 score threshold sweep을 생성한다. precision/recall/F1, false-positive/false-negative counts를 읽고, 데이터셋 분포와 full-recording coverage를 함께 검토한다. 검증 전 자동 그룹화를 금지한다.
-4. decode/fingerprint 경계의 BoundedTaskQueue가 연결되어 있다. 다음으로 labelled corpus를 저장·재생성하는 데이터셋 관리 절차를 만들고, 비교 단계 큐와 작업자 병렬화는 별도 벤치마크 후 결정한다.
+4. decode/fingerprint 경계의 BoundedTaskQueue와 파일별 CPU ProcessPoolExecutor가 연결되어 있다. 파일별 결과 반환 후 SQLite 쓰기는 단일 분석 작업이 직렬 처리한다. 비교 단계의 CPU 병렬화는 별도 메모리/직렬화 벤치마크 후 구현한다.
 5. 검증된 기준에 따른 자동 그룹/그룹 단위 검토 UI와 waveform/spectrogram 시각화를 구현한다. A/B 순차 재생, landmark scatter plot, 개별 쌍의 manual review labels는 Results 테이블에 연결되어 있다.
-6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.
+6. 단일 GPU CUDA 백엔드, CPU/GPU 결과 동등성 테스트, VRAM 제한과 폴백을 구현한다. 이후 멀티 GPU 분배를 추가한다.
 
 ## 22. Experimental spectral-landmark fingerprint pipeline
 
@@ -1088,3 +1088,16 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Log each skipped packet and a per-file summary. Continue decoding later packets. If invalid packets occurred and no valid decoded frame was produced, fail the file rather than saving an empty fingerprint.
 - A skipped packet means that audio interval is absent from the fingerprint stream. Similarity/coverage can therefore be less reliable for damaged files. Do not label the score as fully trustworthy; surface the warning in logs and recommend replacing/re-encoding the source.
 - Keep a regression test with a fake demuxer where one packet raises InvalidDataError and a later packet still yields audio.
+
+
+## 33. CPU multi-process fingerprint extraction
+
+- Performance settings parallel.enabled, parallel.cpu_workers, and parallel.io_workers are connected to file-level fingerprint extraction.
+- resolve_cpu_worker_count() limits the effective process count by available CPUs, CPU worker setting, concurrent file-read setting, and RAM budget. Auto mode uses up to 8 processes. A conservative 64 MiB per-worker reservation floor prevents the automatic scheduler from starting more file workers than the configured RAM budget can reasonably support.
+- With more than one effective worker, use ProcessPoolExecutor with the spawn multiprocessing context. The process initializer installs a shared multiprocessing cancellation event. Each process owns a local MemoryBudget equal to the pipeline RAM limit divided by the number of workers.
+- With one effective worker, run the same file task in a single ThreadPoolExecutor thread to avoid process startup overhead.
+- Submit no more than one pending file per worker. The parent analysis thread consumes completed fingerprints and performs all SQLite writes serially; child processes must never receive or share the parent's SQLite connection.
+- Cancellation sets both the QThread event and shared process event, then cancels pending futures and waits for workers to release their decoder queues and memory reservations. Pause stops submission of new files; already-running files finish before the pause takes effect.
+- The CPU worker process pool currently applies only to fingerprint extraction. Pairwise fingerprint comparison remains serialized in the parent. GPU/CUDA and multi-GPU execution are not implemented; do not report GPU use.
+- Keep the spawn-safe application entry point and call multiprocessing.freeze_support(). Worker entry functions and process initializers must remain module-level/pickleable.
+- CI tests verify worker-count resolution and memory/CPU clamping. Real Windows multi-process cancellation, CPU scaling, and large-corpus RAM behavior still require manual profiling.
