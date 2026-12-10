@@ -187,7 +187,9 @@ class AdaptiveGpuWorkerController:
             self.best_throughput = measured
             self.best_workers = self.target_workers
             self._stable_windows = 0
-            if self.target_workers < self.max_workers:
+            if self._cooldown_windows > 0:
+                self._cooldown_windows -= 1
+            elif self.target_workers < self.max_workers:
                 self.target_workers += 1
         elif self.target_workers > self.best_workers:
             # We are testing one more worker than the best known setting.
@@ -218,13 +220,23 @@ class AdaptiveGpuWorkerController:
                     self.best_throughput * 0.75 + measured * 0.25
                 )
 
-            if self._slow_windows >= 2 and self.target_workers > 1:
-                self.target_workers -= 1
-                self.best_workers = self.target_workers
-                self.best_throughput = measured
-                self._slow_windows = 0
-                self._stable_windows = 0
-                self._cooldown_windows = 3
+            if self._slow_windows >= 2:
+                if self.target_workers > 1:
+                    self.target_workers -= 1
+                    self.best_workers = self.target_workers
+                    # The previous best score belongs to a different
+                    # concurrency level. Re-establish a baseline at the new
+                    # level before probing upward again.
+                    self.best_throughput = None
+                    self._stable_windows = 0
+                    self._slow_windows = 0
+                    self._cooldown_windows = 3
+                else:
+                    # At the minimum, accept the current workload rate as a
+                    # new baseline instead of remaining permanently "slow".
+                    self.best_throughput = measured
+                    self._slow_windows = 0
+                    self._cooldown_windows = 3
             elif self._cooldown_windows > 0:
                 self._cooldown_windows -= 1
             elif (
