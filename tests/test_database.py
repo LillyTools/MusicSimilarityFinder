@@ -109,6 +109,64 @@ class AudioIndexStoreTests(unittest.TestCase):
             self.assertEqual(store.enqueue_duration_candidates(ids, changed)[0], 1)
             self.assertEqual(store.count_comparison_jobs(), 2)
 
+    def test_list_pending_fingerprint_files_returns_each_missing_file_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "one.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "two.wav"), "duration_seconds": 20.5},
+                {"path": str(root / "three.wav"), "duration_seconds": 21.0},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            store.enqueue_duration_candidates(
+                ids,
+                options,
+                fingerprint_version="screening-v1",
+            )
+            candidate_version = store.comparison_version(options, "screening-v1")
+            missing = store.list_pending_fingerprint_files(
+                ids,
+                candidate_version=candidate_version,
+                fingerprint_version="screening-v1",
+            )
+            self.assertEqual(len(missing), 3)
+            self.assertEqual(len({row["file_id"] for row in missing}), 3)
+            self.assertEqual(
+                store.count_pending_fingerprint_files(
+                    ids,
+                    candidate_version=candidate_version,
+                ),
+                3,
+            )
+
+            # Once a file fingerprint is cached, it is omitted on the next pass.
+            store.save_fingerprint(
+                file_id=ids[0],
+                file_revision=indexed[0]["file_revision"],
+                algorithm_version="screening-v1",
+                frame_count=10,
+                sample_rate=22050,
+                hop_size=512,
+                landmark_count=1,
+                payload=b"cached",
+            )
+            missing_after_cache = store.list_pending_fingerprint_files(
+                ids,
+                candidate_version=candidate_version,
+                fingerprint_version="screening-v1",
+            )
+            self.assertEqual(
+                {row["file_id"] for row in missing_after_cache},
+                {ids[1], ids[2]},
+            )
+
     def test_fingerprint_cache_is_revision_and_algorithm_versioned(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -282,7 +282,10 @@ class FingerprintComparisonWorker(QThread):
                     self.progress.emit("comparison", index, int(summary["pairs_total"]))
 
             summary["cancelled"] = bool(summary["cancelled"] or self._cancelled.is_set())
-            results = store.list_comparison_results(limit=2000)
+            results = store.list_comparison_results(
+                limit=2000,
+                fingerprint_version=FINGERPRINT_VERSION,
+            )
             self.completed.emit(summary, results)
         except Exception as exc:
             logger.exception("Fingerprint analysis pipeline failed")

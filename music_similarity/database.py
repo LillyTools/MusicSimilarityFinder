@@ -465,7 +465,7 @@ class AudioIndexStore:
                 WHERE j.state = 'pending'
                     AND j.algorithm_version = ?
                     AND fp.file_id IS NULL
-                ORDER BY file_id
+                ORDER BY 1
                 """,
                 (
                     fingerprint_version, candidate_version,
