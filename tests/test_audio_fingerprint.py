@@ -112,6 +112,13 @@ class AudioFingerprintTests(unittest.TestCase):
         self.assertGreater(same.similarity_score, 0.95)
         self.assertLess(different.similarity_score, same.similarity_score)
 
+    def test_landmarks_are_independent_of_decoder_block_boundaries(self):
+        samples = _musical_test_signal(seconds=7.0)
+        large_blocks = _extract(samples, block_seconds=3.5)
+        small_blocks = _extract(samples, block_seconds=0.17)
+        np.testing.assert_array_equal(large_blocks.landmarks, small_blocks.landmarks)
+        self.assertEqual(large_blocks.frame_count, small_blocks.frame_count)
+
     def test_landmark_payload_round_trip(self):
         fingerprint = _extract(_musical_test_signal(seconds=4.0))
         restored = AudioFingerprint.from_bytes(

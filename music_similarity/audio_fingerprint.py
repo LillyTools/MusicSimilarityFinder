@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from threading import Event
 from typing import Iterable
@@ -165,9 +165,43 @@ def extract_audio_fingerprint(
     window = np.hanning(fft_size).astype(np.float32)
     min_bin = max(2, int(round(35.0 * fft_size / sample_rate)))
     max_bin = min(fft_size // 2 - 1, int(max_frequency_hz * fft_size / sample_rate))
-    peaks_by_frame: list[list[int]] = []
+
+    # Landmark generation needs only the previous seven frames. Retain a
+    # small rolling window rather than every frame's peaks for a long track.
+    peak_history: deque[tuple[int, list[int]]] = deque(
+        maxlen=max(_TARGET_FRAME_DELTAS) + 1
+    )
+    hashes = array("I")
+    positions = array("I")
     frame_count = 0
     tail = np.empty(0, dtype=np.float32)
+
+    def append_frame_peaks(current_peaks: list[int]) -> None:
+        nonlocal frame_count
+        current_index = frame_count
+        for delta in _TARGET_FRAME_DELTAS:
+            anchor_index = current_index - delta
+            if anchor_index < 0:
+                continue
+            anchor_peaks = next(
+                (
+                    peaks for index, peaks in reversed(peak_history)
+                    if index == anchor_index
+                ),
+                [],
+            )
+            if not anchor_peaks or not current_peaks:
+                continue
+            for anchor_bin in anchor_peaks[:_MAX_ANCHOR_PEAKS]:
+                anchor_group = min(1023, anchor_bin // 2)
+                for target_bin in current_peaks[:_MAX_TARGET_PEAKS]:
+                    target_group = min(1023, target_bin // 2)
+                    # 10 bits per frequency group and 8 bits for frame delta.
+                    landmark_hash = (anchor_group << 18) | (target_group << 8) | delta
+                    hashes.append(landmark_hash)
+                    positions.append(anchor_index)
+        peak_history.append((current_index, current_peaks))
+        frame_count += 1
 
     for block in audio_blocks:
         if cancel_event is not None and cancel_event.is_set():
@@ -214,7 +248,7 @@ def extract_audio_fingerprint(
                     windowed = frame_batch * window
                     spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
                     for row in spectra:
-                        peaks_by_frame.append(
+                        append_frame_peaks(
                             _frame_peaks(
                                 row,
                                 min_bin=min_bin,
@@ -222,7 +256,6 @@ def extract_audio_fingerprint(
                                 peak_count=_DEFAULT_PEAKS_PER_FRAME,
                             )
                         )
-                        frame_count += 1
                 finally:
                     if workspace_reservation is not None:
                         workspace_reservation.release()
@@ -238,27 +271,6 @@ def extract_audio_fingerprint(
                 block_reservation.release()
             elif hasattr(block, "release"):
                 block.release()
-
-    hashes = array("I")
-    positions = array("I")
-    for frame_index, anchor_peaks in enumerate(peaks_by_frame):
-        if not anchor_peaks:
-            continue
-        for delta in _TARGET_FRAME_DELTAS:
-            target_index = frame_index + delta
-            if target_index >= len(peaks_by_frame):
-                break
-            target_peaks = peaks_by_frame[target_index]
-            if not target_peaks:
-                continue
-            for anchor_bin in anchor_peaks[:_MAX_ANCHOR_PEAKS]:
-                anchor_group = min(1023, anchor_bin // 2)
-                for target_bin in target_peaks[:_MAX_TARGET_PEAKS]:
-                    target_group = min(1023, target_bin // 2)
-                    # 10 bits per frequency group and 8 bits for frame delta.
-                    landmark_hash = (anchor_group << 18) | (target_group << 8) | delta
-                    hashes.append(landmark_hash)
-                    positions.append(frame_index)
 
     if hashes:
         hash_values = np.frombuffer(hashes.tobytes(), dtype="<u4")
