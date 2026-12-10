@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 from threading import Event
+from time import perf_counter
 from typing import Iterator
 
 import numpy as np
@@ -16,6 +17,11 @@ import numpy as np
 from .memory_budget import MemoryBudget, MemoryReservation
 
 logger = logging.getLogger(__name__)
+
+
+def _add_metric(metrics: dict[str, float | int] | None, key: str, value: float | int) -> None:
+    if metrics is not None:
+        metrics[key] = metrics.get(key, 0) + value
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,7 @@ def iter_audio_blocks(
     block_seconds: float = 10.0,
     memory_budget: MemoryBudget | None = None,
     cancel_event: Event | None = None,
+    metrics: dict[str, float | int] | None = None,
 ) -> Iterator[AudioBlock]:
     """Decode an audio file incrementally into bounded mono float32 blocks.
 
@@ -119,6 +126,7 @@ def iter_audio_blocks(
         )
         block_index += 1
         sample_offset += size
+        _add_metric(metrics, "decoder_blocks", 1)
         # Transfer ownership of the buffer and its reservation to the consumer.
         pending = None
         pending_size = 0
@@ -140,12 +148,17 @@ def iter_audio_blocks(
                 return
 
         try:
+            buffer_started = perf_counter()
             data = np.asarray(frame.to_ndarray(), dtype=np.float32).reshape(-1)
+            _add_metric(metrics, "decoder_buffer_seconds", perf_counter() - buffer_started)
+            _add_metric(metrics, "decoder_samples", int(data.size))
             offset = 0
             while offset < data.size:
                 if cancel_event is not None and cancel_event.is_set():
                     return
+                buffer_started = perf_counter()
                 if not ensure_pending_buffer():
+                    _add_metric(metrics, "decoder_buffer_seconds", perf_counter() - buffer_started)
                     return
 
                 count = min(max_samples - pending_size, data.size - offset)
@@ -154,6 +167,7 @@ def iter_audio_blocks(
                 pending[pending_size:pending_size + count] = data[offset:offset + count]
                 pending_size += count
                 offset += count
+                _add_metric(metrics, "decoder_buffer_seconds", perf_counter() - buffer_started)
 
                 if pending_size >= max_samples:
                     block = take_pending_block()
@@ -179,9 +193,12 @@ def iter_audio_blocks(
             for packet in container.demux(audio_stream):
                 if cancel_event is not None and cancel_event.is_set():
                     return
+                decode_started = perf_counter()
                 try:
                     decoded_frames = packet.decode()
                 except av.error.InvalidDataError as exc:
+                    _add_metric(metrics, "decoder_packet_decode_seconds", perf_counter() - decode_started)
+                    _add_metric(metrics, "decoder_invalid_packets", 1)
                     invalid_packets += 1
                     logger.warning(
                         "Skipping invalid audio packet %d in %s: %s",
@@ -191,13 +208,22 @@ def iter_audio_blocks(
                     )
                     continue
 
+                _add_metric(metrics, "decoder_packet_decode_seconds", perf_counter() - decode_started)
+                _add_metric(metrics, "decoder_packets", 1)
+                _add_metric(metrics, "decoder_frames", len(decoded_frames))
                 for decoded_frame in decoded_frames:
                     decoded_frame_count += 1
-                    for resampled_frame in (resampler.resample(decoded_frame) or []):
+                    resample_started = perf_counter()
+                    resampled_frames = resampler.resample(decoded_frame) or []
+                    _add_metric(metrics, "decoder_resample_seconds", perf_counter() - resample_started)
+                    for resampled_frame in resampled_frames:
                         yield from convert_frame(resampled_frame)
 
             # Flush delayed samples retained by the resampler.
-            for resampled_frame in (resampler.resample(None) or []):
+            resample_started = perf_counter()
+            delayed_frames = resampler.resample(None) or []
+            _add_metric(metrics, "decoder_resample_seconds", perf_counter() - resample_started)
+            for resampled_frame in delayed_frames:
                 yield from convert_frame(resampled_frame)
 
             if invalid_packets:
