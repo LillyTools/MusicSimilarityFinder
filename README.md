@@ -653,21 +653,27 @@ py -3.12 -m venv .venv
 - 백그라운드 폴더 검색, 일시정지, 재개, 중지
 - 발견한 오디오 파일 목록 및 Mutagen 기반 재생시간/스트림 메타데이터 표시
 - 사용자 데이터 폴더에 JSON 설정 원자적 저장
+- SQLite 파일 인덱스 및 안정적인 file_id/file_revision
+- 재생시간 %/초 필터 기반 후보 예약, A-B/B-A 중복 방지
+- PyAV 스트리밍 디코딩과 자동/직접 RAM 예약
+- 실험용 spectral-landmark fingerprint 추출 및 revision/version별 지문 캐시
+- 후보 쌍 지문 비교, experimental similarity/coverage/offset 결과 저장 및 결과 표 표시
+- 파일 크기/수정 시간 캐시 재검사 옵션의 독립적 적용
 
 ### 아직 구현되지 않은 기능
 
-현재는 폴더 검색/메타데이터 인덱싱, SQLite 파일 인덱스, 재생시간 기반 후보 쌍 예약, 스트리밍 디코더, RAM 예약 및 제한 큐 기반까지 구현되어 있다. 다음 기능은 아직 실제 오디오 유사도 분석 파이프라인에 연결되지 않았다.
+현재는 폴더 검색과 SQLite 파일 인덱스, 재생시간 후보 예약, 스트리밍 디코딩, 실험용 스펙트럼 랜드마크 지문 추출 및 후보 점수/coverage 계산까지 연결되어 있다. 지문은 파일 revision과 알고리즘 버전별로 압축 캐시되며, 결과 탭에 실험 점수와 양방향 coverage, 정렬 오프셋을 표시한다.
 
-- 스트리밍 디코더·RAM 예산·bounded queue를 특징 추출 작업자와 통합
-- 양성/음성 데이터셋으로 검증한 오디오 특징 추출/지문 알고리즘
-- 버전 관리되는 오디오 특징 캐시와 실제 캐시 재계산 정책
-- 예약된 후보 쌍의 오디오 지문 정밀 비교 및 전체 녹음 coverage 판정
-- 오디오 유사본 그룹 생성 및 결과 탭 연결
-- 오디오 지문/스펙트로그램 비교 패널과 A/B 재생
-- 분석 작업자의 멀티스레드/멀티프로세스 실행
-- GPU 검색, 선택, 가속 및 멀티 GPU 작업 분배
+아직 미완료이거나 검증되지 않은 기능:
 
-설정 화면의 해시/특징 캐시 재검사/고급 병렬 분석 옵션은 다음 분석 엔진 단계에서 연결할 항목이다. 재생시간 필터와 후보 예약은 스캔 후 별도 백그라운드 단계에서 동작하지만, 아직 음악 유사도 판정 결과는 만들지 않는다.
+- 동일 녹음의 재인코딩, 샘플레이트 변환, 음량 차이, 무음 추가/삭제를 포함한 양성 데이터셋과 다른 녹음/커버/리믹스 음성 데이터셋을 통한 정확도 검증
+- 부분 구간만 일치하는 다른 녹음을 배제하기 위한 보수적인 전체 녹음 coverage 규칙 및 threshold 보정
+- 검증된 기준에 따른 자동 그룹 생성, 그룹별 검토/확인/보류 상태
+- A/B 오디오 재생, 파형/스펙트로그램/랜드마크 시각화
+- 분석 worker의 CPU 멀티스레드/멀티프로세스 및 GPU/멀티 GPU
+- BoundedTaskQueue를 실제 디코드/지문/비교 단계 사이에 연결하는 producer-consumer 파이프라인
+
+현재 결과 점수는 실험용 screening 지표다. 서로 다른 녹음, 커버, 라이브 버전, 리믹스에서의 오탐률을 실데이터로 확인하기 전에는 동일 녹음 확정이나 자동 그룹 생성에 사용하지 않는다. 순수 파일 해시는 기본적으로 비활성화되어 있고 아직 계산 기능에 연결되지 않았다. CPU/I/O 작업자 수 옵션도 실제 worker 수 조절에는 아직 연결되지 않았다.
 
 ### 현재 실행 파일 구조
 
@@ -681,6 +687,7 @@ MusicSimilarityFinder/
 ├─ music_similarity/
 │  ├─ __init__.py
 │  ├─ audio_decoder.py
+│  ├─ audio_fingerprint.py
 │  ├─ memory_budget.py
 │  ├─ bounded_queue.py
 │  ├─ database.py
@@ -712,19 +719,22 @@ MusicSimilarityFinder/
 ## 11. 구현 현황 업데이트
 
 ### 현재 구현됨
-- 폴더 검사 결과를 폴더 탭 오른쪽의 오디오 파일 표에 실시간 표시한다. UI 회귀 테스트는 검색된 행이 실제 표시되는지 확인한다.
-- PyAV/FFmpeg로 오디오를 스트리밍 디코딩하고 mono float32 블록으로 반환한다. 기본 리샘플링은 22,050 Hz이며 블록 길이는 설정할 수 있다.
-- 자동/직접 RAM 예산과 예약/해제 관리자, 고정 용량 작업 큐를 구현했다. 디코더는 선택적으로 RAM 예약을 사용한다.
-- SQLite 파일 인덱스는 안정적인 file_id와 파일 revision을 유지하고, 재생시간 조건으로 후보 쌍을 DB에 예약한다. A-B/B-A 및 반복 예약은 UNIQUE 키로 막는다.
-- 후보 쌍 예약은 QThread에서 실행하며 일시정지/재개/중지를 지원한다.
+- 폴더 검사 결과를 폴더 탭 오른쪽 오디오 파일 표에 실시간 표시한다.
+- PyAV/FFmpeg로 오디오를 22,050 Hz mono float32 블록으로 스트리밍 디코딩한다.
+- 실험용 spectral-landmark 지문을 추출한다. FFT 4096/hop 512를 사용하며, landmark 생성에 필요한 최근 8프레임의 peak 정보만 유지한다.
+- 지문은 SQLite에 (file_id, file_revision, algorithm_version) 키로 압축 캐시한다.
+- 재생시간 필터 후보를 별도 QThread에서 분석하고, 랜드마크 일치 점수/양방향 coverage/시간 정렬 오프셋을 DB 및 오디오 결과 탭에 표시한다.
+- 파일 크기 및 수정 시간 재검사 조건을 독립적으로 적용한다. 비활성 조건의 기존 기준값을 보존해 나중에 옵션을 켰을 때 변경을 감지할 수 있다.
+- MemoryBudget은 디코더 프레임과 지문 추출의 일부 scratch/FFT 작업 버퍼 예약에 연결되어 있다.
 
 ### 아직 구현되지 않음
-- 스트리밍 디코더/메모리 예산/제한 큐를 실제 특징 추출 worker에 연결하는 분석 pipeline
-- 오디오 지문 특징 추출 및 양성·음성 데이터셋 기반 정확도 검증
-- 특징 캐시, 정밀 유사도 비교, 전체 녹음 coverage 판정 및 유사본 그룹 생성
-- 결과 그룹 UI, A/B 재생, 파형/스펙트로그램/지문 시각화
-- CPU/GPU 병렬 분석과 멀티 GPU 작업 분배
-- PyAV CI 검증은 생성한 WAV fixture 기반이며 실제 사용자 PC의 모든 코덱/손상 파일 호환성을 보증하지 않는다.
+- BoundedTaskQueue는 독립 모듈과 테스트로 존재하지만 실제 decode/fingerprint/compare 단계 사이에는 아직 연결되지 않았다.
+- CPU/I/O 작업자 수 제어, 멀티스레드/멀티프로세스 분석, GPU 및 멀티 GPU.
+- 실제 음원 labelled corpus 기반 정밀도/재현율 검증과 보수적인 전체 녹음 coverage threshold.
+- 자동 유사본 그룹 생성, 검토/확인/보류 기능, A/B 재생, 파형/스펙트로그램/랜드마크 시각화.
+- CI는 생성 WAV fixture와 synthetic signal로 검증한다. 실제 MP3/FLAC 재인코딩 및 모든 코덱/손상 파일 호환성을 보증하지 않는다.
+
+랜드마크 점수와 coverage는 실험용 screening 지표이며 동일 녹음 확정값이 아니다. 실데이터 오탐 검증 전 자동 그룹화나 파일 변경/삭제 동작을 구현하지 않는다。
 
 
 ## 20. RAM 예산 및 제한 작업 큐
@@ -733,7 +743,7 @@ MusicSimilarityFinder/
 - `MemoryBudget.reserve()`는 예산이 모자라면 메모리가 반환될 때까지 기다리며, 요청 하나가 전체 한도를 넘으면 즉시 오류를 낸다. 예약 객체는 `release()` 또는 `with`로 해제하며 중복 해제는 안전하다.
 - `music_similarity/bounded_queue.py`는 고정 용량 작업 큐다. 큐가 꽉 차면 생산자가 대기하고, 종료 시에는 남은 작업을 비우거나 명시적으로 폐기할 수 있다.
 - `audio_decoder.py`는 선택적으로 MemoryBudget을 받아 디코딩 프레임과 출력 블록의 예약을 관리한다. 블록 소비자는 처리가 끝나면 `with block:` 또는 `block.release()`로 출력 버퍼 예약을 반환해야 한다.
-- 메모리 관리자/큐/디코더는 단위 테스트로 검증되지만, 아직 GUI 분석 작업자와 실제 후보 비교 파이프라인에는 연결되지 않았다. FFmpeg/PyAV 내부 네이티브 버퍼의 실제 RAM까지 완전히 강제 제한하는 기능으로 과장하지 않는다.
+- MemoryBudget은 현재 스트리밍 디코더 프레임과 지문 추출의 scratch/FFT 작업 버퍼 예약에 연결되어 있다. BoundedTaskQueue는 아직 실제 worker stage 사이에 연결되지 않았다. RAM 예약은 Python 측 일부 버퍼를 대상으로 하며 FFmpeg/PyAV 내부 native 메모리나 전체 OS 메모리를 완전히 제한하지 않는다.
 
 
 ## 21. SQLite 파일 인덱스 및 비교 후보 예약
@@ -743,5 +753,18 @@ MusicSimilarityFinder/
 - 파일 크기, 수정 시간(ns), 재생시간, 샘플레이트, 채널 정보가 바뀌면 `file_revision`이 증가한다. 이 값은 파일/후보 예약의 변경 이력용이며 유사도 점수로 사용하지 않는다.
 - 스캔이 끝나면 현재 검색에서 확인한 파일 ID만 대상으로 재생시간 %/초 AND/OR 필터를 적용한다. 후보 쌍은 generator에서 순차로 받아 500개 이하 배치로 SQLite에 저장한다. 전체 all-pairs 목록을 메모리에 만들지 않는다.
 - 쌍의 파일 ID는 항상 작은 값/큰 값 순서로 정규화한다. `(file_id_low, file_id_high, file_revision_low, file_revision_high, algorithm_version)` UNIQUE 제약으로 A-B/B-A, 반복 스캔, 같은 설정의 중복 예약을 막는다. 파일 변경으로 revision이 증가하면 이전 revision의 미처리 예약을 취소한다.
-- 필터 설정이 바뀌면 예약 버전이 달라진다. 비교 후보 예약은 단지 재생시간이 비슷한 쌍을 DB에 저장한 것이며, 동일 녹음 확인이나 유사도 점수를 뜻하지 않는다.
-- 후보 생성은 별도 QThread에서 수행하고 일시정지/재개/중지를 지원한다. 실제 오디오 특징 추출/지문 정밀 비교, 결과 그룹 생성 및 A/B 재생은 다음 개발 단계다.
+- 필터 설정이나 지문 알고리즘 버전이 바뀌면 예약 버전이 달라진다. 후보 생성과 지문 비교는 별도 QThread에서 수행하며 일시정지/재개/중지를 지원한다.
+- audio_fingerprints는 file_id/revision/algorithm_version별 랜드마크 payload를 zlib 압축 저장한다. comparison_results는 실험 점수, 양방향 coverage, 매칭 랜드마크 수, 시간 정렬 오프셋을 저장하며 결과 탭은 현재 지문 버전의 결과를 표시한다.
+- 크기/수정 시간 캐시 재검사 설정은 서로 독립적이다. 비활성화된 조건의 이전 기준값은 보존해 이후 옵션을 다시 켰을 때 변경을 감지할 수 있다. 같은 크기/mtime을 유지한 채 내용만 바뀐 파일은 감지하지 못한다.
+- 후보 예약과 실험 점수는 동일 녹음 확정 판정이나 유사본 그룹이 아니다. 실제 음원 데이터셋 검증, full-recording coverage 기준, 그룹 생성 및 A/B 재생은 다음 단계다.
+
+
+## 22. 실험용 spectral-landmark 지문 및 결과 파이프라인
+
+- 모듈: music_similarity/audio_fingerprint.py, 알고리즘 버전: spectral-landmark-exp1.
+- 입력은 PyAV 디코더의 22,050 Hz mono float32 블록이다. 기본 FFT 크기 4096, hop 512를 사용하고 35 Hz~8 kHz 범위의 local spectral peaks를 추출한다. 시간 간격 2/4/7 frame의 anchor/target peak 조합이 landmark hash가 된다.
+- 최근 8프레임의 peak 이력만 유지하므로 긴 녹음 전체의 spectral peak 프레임 배열을 누적하지 않는다. FFT 작업 배치는 최대 32프레임이다. 최종 landmark 목록은 파일별 캐시/비교를 위해 보유하므로 전체 지문 메모리까지 RAM 예산으로 완전히 제한되는 것은 아니다.
+- 비교기는 반복 landmark hash로 일정 시간 오프셋을 추정하고 두 방향 feature coverage의 harmonic mean을 실험 점수로 반환한다. 이 점수는 동일 녹음의 진실값이 아니다.
+- 지문은 file_id/revision/algorithm version별로 SQLite에 압축 저장한다. 비교 결과는 점수, coverage A/B, matched landmark count, alignment offset을 저장하고 오디오 결과 탭에 표시한다.
+- CI synthetic tests는 gain, 앞뒤 silence, 반전된 음표 순서, silence 입력, serialization, RAM lease 반환 및 decoder block boundary 불변성을 확인한다. 실제 MP3/FLAC 재인코딩 정확도나 오탐률을 증명하지 않는다.
+- 실데이터 labelled corpus로 precision/recall과 전체 녹음 coverage threshold를 검증하기 전까지 자동 그룹화나 자동 삭제에 사용하지 않는다.

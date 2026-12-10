@@ -978,21 +978,19 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 
 ### 다음 구현 우선순위
 
-1. 실제 Windows에서 오른쪽 파일 표, 저장된 SQLite 인덱스, 일시정지/취소 및 PyAV 설치를 확인한다.
-2. 동일 녹음 양성/다른 녹음 음성 데이터셋을 마련하고 CPU 오디오 지문 후보를 검증한다.
-3. 버전이 포함된 오디오 특징 캐시와 실제 파일 크기/수정시간 재검사 정책을 구현한다.
-4. 현재 구현한 스트리밍 디코더, MemoryBudget, bounded queue를 특징 추출 worker에 통합한다.
-5. 예약된 후보 쌍에 대해 오디오 지문 정밀 비교 및 전체 녹음 coverage 확인을 구현한다.
-6. 신뢰도 검증을 거쳐 결과 그룹 생성, 결과 탭, A/B 재생 및 지문 시각화를 연결한다.
-7. CPU 병렬 처리 최적화 후 GPU/멀티 GPU를 단계적으로 연결한다.
+1. 실제 Windows에서 폴더/결과 UI, PyAV 코덱 지원, SQLite 캐시, 중지/재개를 확인한다.
+2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다.
+3. 랜드마크 알고리즘의 false positive/negative, precision/recall, 처리 시간, 지문 크기를 측정하고 full-recording coverage 기준을 보수적으로 정한다. 검증 전 자동 그룹화를 금지한다.
+4. BoundedTaskQueue를 decode/fingerprint/compare 단계 사이에 연결하고 producer-consumer back-pressure, 취소, 오류 복구를 통합한다.
+5. 검증된 기준에 따른 그룹/검토 UI, A/B 재생, 파형/스펙트로그램/랜드마크 시각화를 구현한다.
+6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.NaN
 
-새 AI는 오디오 지문 알고리즘이나 GPU 백엔드를 검증 없이 구현 완료로 간주하지 않는다. 실제 Windows 실행 및 장치 검증 여부를 보고한다.
+## 22. Experimental spectral-landmark fingerprint pipeline
 
-## 21. SQLite 파일 인덱스 및 비교 후보 예약 계약
-
-- `music_similarity/database.py`는 `audio_index.sqlite3`에 영구 파일 카탈로그와 비교 후보 예약을 저장한다. 정규화 실제 경로에 UNIQUE 제약을 두고 안정적인 정수 `file_id`를 반환한다.
-- 카탈로그는 경로/이름/확장자/크기/수정 시간(ns)/재생시간/샘플레이트/채널 및 `file_revision`만 저장한다. 태그를 읽거나 일치 판단에 사용하지 않는다. 파일 크기는 유사도 기준이 아니다.
-- 크기, mtime, duration, sample rate, channels 중 저장값이 바뀌면 `file_revision`을 증가시킨다. 이전 revision의 pending 비교 후보는 `cancelled` 상태로 바꾼다. 동일 크기와 동일 mtime인데 내용이 바뀐 예외까지 감지한다고 주장하지 않는다.
-- 후보 쌍은 현재 스캔된 file_id에 대해서만 생성한다. `generate_candidate_pairs()`를 순회해 최대 500행 단위로 SQLite INSERT OR IGNORE한다. Python에서 전체 후보 쌍을 list로 만들지 않는다.
-- 키는 `(min(file_id_a,file_id_b), max(...), revision_low, revision_high, candidate_version)`이다. candidate_version에는 duration filter 값이 포함된다. 이 테이블은 후보 예약일 뿐 실제 유사도 계산 결과가 아니다.
-- CandidateQueueWorker는 QThread에서 실행하고 pause/resume/cancel을 지원한다. 향후 특징 추출 worker와 결과 저장기는 SQLite 연결을 공유하지 말고 스레드/작업별 연결을 연다.
+- Implementation: music_similarity/audio_fingerprint.py; version: spectral-landmark-exp1.
+- Input is streaming 22,050 Hz mono float32 blocks from PyAV. Default STFT uses FFT 4096 and hop 512; local spectral peaks between 35 Hz and 8 kHz are paired across frame deltas 2, 4, and 7 to form landmark hashes.
+- Only the most recent eight frames of peak bins are retained. FFT workspace batches are capped at 32 frames. The final landmark sequence is retained per file for caching and pair comparison, so the complete process/native decoder memory is not strictly capped by MemoryBudget.
+- Pair comparison estimates a temporal offset from repeated landmark-hash votes and returns an experimental harmonic-mean score from directional feature coverage. It is not a validated same-recording verdict.
+- Fingerprints are zlib-compressed in SQLite and keyed by (file_id, file_revision, algorithm_version). Comparison results store algorithm version, score, both coverage values, matched landmark count, and alignment offset.
+- Synthetic tests cover gain, leading/trailing silence, reversed note order, silence, serialization, memory lease release, and decoder block-boundary invariance. They do not establish codec re-encode accuracy or real-world false-positive rates.
+- Do not generate automatic duplicate groups or delete files from these scores until a labelled real-world corpus establishes thresholds, precision/recall, and full-recording coverage requirements.
