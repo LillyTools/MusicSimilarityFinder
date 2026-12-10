@@ -271,11 +271,21 @@ class SettingsDialog(QDialog):
         self.max_vram.setValue(int(settings["compute"].get("max_vram_mb", 0) or 0))
         self.max_vram.setToolTip(tr("compute_vram_tip", language))
 
+        self.opencl_queues = QSpinBox()
+        self.opencl_queues.setRange(1, 4)
+        self.opencl_queues.setValue(
+            min(4, max(1, int(settings["compute"].get("opencl_queues", 2) or 2)))
+        )
+        self.opencl_queues.setToolTip(tr("compute_opencl_queues_tip", language))
+        opencl_queues_label = QLabel(tr("compute_opencl_queues", language))
+        opencl_queues_label.setToolTip(tr("compute_opencl_queues_tip", language))
+
         compute_status = QLabel(tr("compute_probe_status", language, status=device_status))
         compute_status.setWordWrap(True)
         compute_form.addRow(QLabel(tr("compute_mode", language)), self.compute_mode)
         compute_form.addRow(QLabel(tr("compute_device", language)), self.compute_device)
         compute_form.addRow(QLabel(tr("compute_vram", language)), self.max_vram)
+        compute_form.addRow(opencl_queues_label, self.opencl_queues)
         compute_form.addRow(self.allow_cpu_fallback)
         performance_layout.addWidget(compute_group)
         self.compute_mode.currentIndexChanged.connect(
@@ -283,6 +293,12 @@ class SettingsDialog(QDialog):
                 self.compute_mode.currentData() in ("auto", "cuda", "opencl")
             )
         )
+        self.compute_mode.currentIndexChanged.connect(
+            lambda _index: self.opencl_queues.setEnabled(
+                self.compute_mode.currentData() in ("auto", "opencl")
+            )
+        )
+        self.opencl_queues.setEnabled(current_mode in ("auto", "opencl"))
         self.compute_device.setEnabled(
             self.compute_mode.currentData() in ("auto", "cuda", "opencl")
         )
@@ -301,6 +317,7 @@ class SettingsDialog(QDialog):
             self.combine, self.parallel_enabled, self.cpu_workers, self.io_workers, self.gpu_workers,
             self.memory_mode, self.max_ram, self.block_seconds,
             self.compute_mode, self.compute_device, self.allow_cpu_fallback, self.max_vram,
+            self.opencl_queues,
         ]
         for control in self.controls:
             control.setMouseTracking(True)
@@ -363,4 +380,5 @@ class SettingsDialog(QDialog):
         )
         self.values["compute"]["allow_cpu_fallback"] = self.allow_cpu_fallback.isChecked()
         self.values["compute"]["max_vram_mb"] = self.max_vram.value()
+        self.values["compute"]["opencl_queues"] = self.opencl_queues.value()
         super().accept()
