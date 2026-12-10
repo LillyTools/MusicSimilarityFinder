@@ -301,6 +301,118 @@ class AudioIndexStoreTests(unittest.TestCase):
             self.assertIn("file_revision_high", results[0])
             self.assertAlmostEqual(results[0]["similarity_score"], 0.8)
 
+    def test_completed_pair_cache_is_reused_across_candidate_filter_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "a.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "b.wav"), "duration_seconds": 20.5},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            first_filter = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            inserted, _, _ = store.enqueue_duration_candidates(
+                ids, first_filter, fingerprint_version="comparison-test-v1"
+            )
+            self.assertEqual(inserted, 1)
+            job = next(store.iter_pending_comparison_jobs(
+                ids,
+                candidate_version=store.comparison_version(first_filter, "comparison-test-v1"),
+            ))
+            store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="comparison-test-v1",
+                similarity_score=0.81,
+                coverage_low=0.9,
+                coverage_high=0.88,
+                matched_landmarks=125,
+                alignment_offset_seconds=0.2,
+            )
+
+            wider_filter = dict(first_filter, max_seconds=2.0)
+            inserted_again, _, _ = store.enqueue_duration_candidates(
+                ids, wider_filter, fingerprint_version="comparison-test-v1"
+            )
+            self.assertEqual(inserted_again, 0)
+            self.assertEqual(list(store.iter_pending_comparison_jobs(
+                ids,
+                candidate_version=store.comparison_version(wider_filter, "comparison-test-v1"),
+            )), [])
+
+            # A modified source file or a changed algorithm version invalidates
+            # the pair cache and allows a fresh comparison.
+            changed = store.upsert_audio_files([{
+                "path": str(root / "b.wav"),
+                "size": 123,
+                "mtime_ns": 10,
+                "duration_seconds": 20.5,
+            }])[0]
+            self.assertGreater(changed["file_revision"], indexed[1]["file_revision"])
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, wider_filter, fingerprint_version="comparison-test-v1"
+            )[0], 1)
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, wider_filter, fingerprint_version="comparison-test-v2"
+            )[0], 1)
+
+    def test_completed_comparison_results_are_backfilled_into_cache(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "audio_index.sqlite3"
+            store = AudioIndexStore(database)
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "old_a.wav"), "duration_seconds": 12.0},
+                {"path": str(root / "old_b.wav"), "duration_seconds": 12.2},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            store.enqueue_duration_candidates(ids, options, fingerprint_version="legacy-fp")
+            job = next(store.iter_pending_comparison_jobs(
+                ids, candidate_version=store.comparison_version(options, "legacy-fp")
+            ))
+            store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="legacy-fp",
+                similarity_score=0.72,
+                coverage_low=0.8,
+                coverage_high=0.79,
+                matched_landmarks=90,
+                alignment_offset_seconds=0.0,
+            )
+
+            # Simulate an older database with results but no cache table.
+            connection = sqlite3.connect(str(database))
+            try:
+                connection.execute("DROP TABLE comparison_cache")
+                connection.commit()
+            finally:
+                connection.close()
+            reopened = AudioIndexStore(database)
+            changed_filter = dict(options, max_seconds=3.0)
+            self.assertEqual(reopened.enqueue_duration_candidates(
+                ids, changed_filter, fingerprint_version="legacy-fp"
+            )[0], 0)
+
     def test_candidate_reservations_change_when_fingerprint_version_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
