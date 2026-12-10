@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from music_similarity.i18n import resolve_language, tr
+from music_similarity.audio_fingerprint import FINGERPRINT_VERSION
 from music_similarity.main_window import MainWindow
 from music_similarity.settings import DEFAULT_SETTINGS
 from music_similarity.settings_dialog import SettingsDialog
