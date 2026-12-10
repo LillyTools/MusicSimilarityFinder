@@ -814,6 +814,6 @@ CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨�
 
 ## 27. 앱 아이콘 및 PyAV 복구 안내
 
-- Windows 앱 아이콘은 `assets/music-similarity-finder.ico`의 다중 해상도 리소스를 사용한다. `QApplication`과 메인 창에 설정되어 제목 표시줄 및 작업 표시줄 아이콘으로 표시된다.
+- Windows 앱 아이콘은 `assets/music-similarity-finder.svg`의 벡터 SVG 리소스를 사용한다. `QApplication`과 메인 창에 설정되어 제목 표시줄 및 작업 표시줄 아이콘으로 표시된다.
 - PyAV(`av`)는 `requirements.txt`의 필수 분석 의존성이다. 실행 환경에서 빠져 있어도 앱 모듈 import 단계에서 전체 프로그램이 종료되지 않도록 오디오 디코더 함수가 실제 호출될 때 PyAV를 가져온다.
 - PyAV가 없으면 시작 시 안내 창을 띄우며, 지문 디코딩 시에도 `update.bat` 실행을 지시하는 명확한 오류를 발생시킨다. `run.bat`은 설치를 자동 수행하지 않고 앱만 실행하는 원칙을 유지한다.

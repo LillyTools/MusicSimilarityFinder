@@ -1034,7 +1034,7 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 
 ## 27. Application icon and missing PyAV recovery
 
-- The Windows multi-resolution icon is stored at `assets/music-similarity-finder.ico`. Set it on both QApplication and the main window so the title bar/taskbar use the project icon.
+- The Windows vector SVG icon is stored at `assets/music-similarity-finder.svg`. Set it on both QApplication and the main window so the title bar/taskbar use the project icon.
 - PyAV (`av`) remains a required package in `requirements.txt`, but do not import it at module import time. Import it inside the actual audio decoding function so a missing optional runtime installation does not prevent the folder scanner and UI from starting.
 - When PyAV is missing, show a localized startup warning and raise an actionable decoder error directing the user to run `update.bat`. Keep `run.bat` as a pure application launcher; never install packages from it.
 - Keep a regression test that blocks the `av` import and verifies the decoder reports the recovery command.

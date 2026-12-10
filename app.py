@@ -21,7 +21,7 @@ def main() -> int:
     app.setOrganizationName("LillyTools")
     app.setApplicationVersion("0.1.0")
 
-    icon_path = Path(__file__).resolve().parent / "assets" / "music-similarity-finder.ico"
+    icon_path = Path(__file__).resolve().parent / "assets" / "music-similarity-finder.svg"
     if icon_path.is_file():
         app.setWindowIcon(QIcon(str(icon_path)))
 
