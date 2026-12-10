@@ -814,6 +814,7 @@ class FingerprintComparisonWorker(QThread):
             self.progress.emit("workers", worker_count, worker_limit)
 
             if files:
+                gpu_stage_started = perf_counter()
                 # CPU-bound Python landmark work uses spawned processes.
                 # GPU files use threads and one independent shared backend per device.
                 use_process_pool = not using_gpu and worker_count > 1
@@ -990,6 +991,50 @@ class FingerprintComparisonWorker(QThread):
                         cancel_futures=self._cancelled.is_set(),
                     )
                     self._process_cancel_event = None
+                    if using_gpu:
+                        gpu_stage_seconds = max(1e-9, perf_counter() - gpu_stage_started)
+                        total_backend_seconds = 0.0
+                        total_fft_frames = 0
+                        total_fft_calls = 0
+                        for device_id, backend in gpu_backends.items():
+                            stats_method = getattr(backend, "performance_stats", None)
+                            if not callable(stats_method):
+                                continue
+                            stats = stats_method()
+                            calls = int(stats.get("calls", 0))
+                            frames = int(stats.get("frames", 0))
+                            backend_seconds = float(stats.get("seconds", 0.0))
+                            activity_percent = min(
+                                100.0,
+                                backend_seconds / gpu_stage_seconds * 100.0,
+                            )
+                            total_backend_seconds += backend_seconds
+                            total_fft_frames += frames
+                            total_fft_calls += calls
+                            logger.info(
+                                "GPU FFT activity: %s (%s) | calls=%d | frames=%d | avg_batch=%.1f | backend_time=%.2fs | extraction_wall=%.2fs | backend_activity=%.1f%%",
+                                device_id,
+                                getattr(backend, "device_name", "GPU"),
+                                calls,
+                                frames,
+                                frames / calls if calls else 0.0,
+                                backend_seconds,
+                                gpu_stage_seconds,
+                                activity_percent,
+                            )
+                        aggregate_activity = min(
+                            100.0,
+                            total_backend_seconds / gpu_stage_seconds * 100.0,
+                        )
+                        logger.info(
+                            "GPU FFT aggregate: devices=%d | calls=%d | frames=%d | backend_time=%.2fs | extraction_wall=%.2fs | summed_backend_activity=%.1f%%",
+                            len(gpu_backends),
+                            total_fft_calls,
+                            total_fft_frames,
+                            total_backend_seconds,
+                            gpu_stage_seconds,
+                            aggregate_activity,
+                        )
                     # Release the selected GPU context before CPU pair comparison.
                     gpu_backends.clear()
 
