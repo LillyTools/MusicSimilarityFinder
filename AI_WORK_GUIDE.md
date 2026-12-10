@@ -1112,14 +1112,14 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - CUDA mode is restricted to one file worker / one selected GPU at a time to avoid multiple process CUDA contexts and VRAM overcommit. CPU mode retains the configured ProcessPoolExecutor.
 - CudaFftBackend copies bounded frame batches to CUDA, executes torch.fft.rfft, and returns float32 magnitudes to NumPy for existing peak extraction. It applies a best-effort PyTorch allocator fraction based on currently free VRAM and optional max_vram_mb; this is not a hard total-VRAM guarantee.
 - ComputeBackendError identifies accelerator initialization/kernel failures. When allow_cpu_fallback is true, retry that file from the beginning on CPU. Decoder/I/O errors must not be mistaken for accelerator failures or silently retried as CPU tasks.
-- Windows optional install_gpu.bat installs PyTorch 2.15.0 for CUDA 13.2. The 2.15.0 cu132 wheel list includes Windows x64 cp312-cp315; supported CUDA SASS architectures are Turing and newer. Do not require a locally installed CUDA Toolkit; users need a compatible NVIDIA driver.
+- Windows optional install_gpu.bat installs PyTorch 2.15.0 for CUDA 13.2. The 2.15.0 cu132 wheel list includes Windows x64 cp312-cp315; supported CUDA SASS architectures are Turing and newer; list_cuda_devices() filters devices below compute capability 7.5. Do not require a locally installed CUDA Toolkit; users need a compatible NVIDIA driver.
 - There is one selected CUDA device only. Multi-GPU distribution, GPU comparison kernels, and actual performance claims require separate implementation and device benchmarks.
 
 
 ## 35. CPU-parallel pair comparison
 
 - Pairwise comparison uses ProcessPoolExecutor when the effective CPU worker count exceeds one. Resolve the worker count with the same CPU/IO/RAM limits as fingerprint extraction.
-- The comparison process initializer creates its own AudioIndexStore connection and process-local two-entry LRU fingerprint cache. Each task receives only the compact comparison-job metadata, loads the required persisted fingerprints, and returns numeric comparison output.
+- The comparison process initializer creates its own AudioIndexStore connection and process-local LRU fingerprint cache limited to two entries and a per-worker byte budget. Each task receives only the compact comparison-job metadata, loads the required persisted fingerprints, and returns numeric comparison output.
 - Do not send entire fingerprint arrays through multiprocessing IPC for every pair. Keep the per-process cache bounded; do not materialize the full pending job list in memory.
 - Limit pending futures to twice the effective process count. The QThread consumes completions and alone performs SQLite writes/failure-state updates.
 - Use WAL readers and independent connections. Do not share sqlite3 connections across processes.

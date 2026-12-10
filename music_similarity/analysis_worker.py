@@ -36,7 +36,9 @@ _PROCESS_CANCEL_EVENT = None
 _COMPARISON_STORE: AudioIndexStore | None = None
 _COMPARISON_CANCEL_EVENT = None
 _COMPARISON_FINGERPRINT_CACHE: OrderedDict[tuple[int, int], AudioFingerprint] = OrderedDict()
+_COMPARISON_FINGERPRINT_CACHE_BYTES = 0
 _COMPARISON_CACHE_LIMIT = 2
+_COMPARISON_CACHE_BYTES_LIMIT = 16 * 1024 * 1024
 
 
 def _available_cpu_count() -> int:
@@ -151,12 +153,19 @@ def _fingerprint_file_task(
         }
 
 
-def _initialize_comparison_process(database_path: str, cancel_event) -> None:
+def _initialize_comparison_process(
+    database_path: str,
+    cancel_event,
+    cache_bytes_limit: int,
+) -> None:
     """Create a process-local SQLite reader and bounded fingerprint cache."""
     global _COMPARISON_STORE, _COMPARISON_CANCEL_EVENT, _COMPARISON_FINGERPRINT_CACHE
+    global _COMPARISON_FINGERPRINT_CACHE_BYTES, _COMPARISON_CACHE_BYTES_LIMIT
     _COMPARISON_STORE = AudioIndexStore(database_path)
     _COMPARISON_CANCEL_EVENT = cancel_event
     _COMPARISON_FINGERPRINT_CACHE = OrderedDict()
+    _COMPARISON_FINGERPRINT_CACHE_BYTES = 0
+    _COMPARISON_CACHE_BYTES_LIMIT = max(1, int(cache_bytes_limit))
 
 
 def _load_comparison_process_fingerprint(
@@ -184,10 +193,17 @@ def _load_comparison_process_fingerprint(
         hop_size=raw["hop_size"],
         algorithm_version=FINGERPRINT_VERSION,
     )
-    _COMPARISON_FINGERPRINT_CACHE[key] = fingerprint
-    _COMPARISON_FINGERPRINT_CACHE.move_to_end(key)
-    while len(_COMPARISON_FINGERPRINT_CACHE) > _COMPARISON_CACHE_LIMIT:
-        _COMPARISON_FINGERPRINT_CACHE.popitem(last=False)
+    global _COMPARISON_FINGERPRINT_CACHE_BYTES
+    fingerprint_bytes = int(fingerprint.landmarks.nbytes)
+    if fingerprint_bytes <= _COMPARISON_CACHE_BYTES_LIMIT:
+        while _COMPARISON_FINGERPRINT_CACHE and (
+            len(_COMPARISON_FINGERPRINT_CACHE) >= _COMPARISON_CACHE_LIMIT
+            or _COMPARISON_FINGERPRINT_CACHE_BYTES + fingerprint_bytes > _COMPARISON_CACHE_BYTES_LIMIT
+        ):
+            _, evicted = _COMPARISON_FINGERPRINT_CACHE.popitem(last=False)
+            _COMPARISON_FINGERPRINT_CACHE_BYTES -= int(evicted.landmarks.nbytes)
+        _COMPARISON_FINGERPRINT_CACHE[key] = fingerprint
+        _COMPARISON_FINGERPRINT_CACHE_BYTES += fingerprint_bytes
     return fingerprint
 
 
@@ -633,7 +649,17 @@ class FingerprintComparisonWorker(QThread):
                         max_workers=comparison_worker_count,
                         mp_context=comparison_context,
                         initializer=_initialize_comparison_process,
-                        initargs=(str(self.database_path), comparison_cancel_event),
+                        initargs=(
+                            str(self.database_path),
+                            comparison_cancel_event,
+                            max(
+                                8 * 1024 * 1024,
+                                min(
+                                    128 * 1024 * 1024,
+                                    (budget.limit_bytes // comparison_worker_count) // 4,
+                                ),
+                            ),
+                        ),
                     )
                     jobs = iter(store.iter_pending_comparison_jobs(
                         self.file_ids,

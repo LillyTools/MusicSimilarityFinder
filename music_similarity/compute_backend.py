@@ -17,15 +17,27 @@ def list_cuda_devices() -> tuple[list[dict[str, Any]], str]:
         if not torch.cuda.is_available():
             return [], "PyTorch is installed, but no usable NVIDIA CUDA device was detected."
         devices = []
+        unsupported = []
         for index in range(torch.cuda.device_count()):
             props = torch.cuda.get_device_properties(index)
+            major = int(props.major)
+            minor = int(props.minor)
+            name = str(props.name)
+            if major < 7 or (major == 7 and minor < 5):
+                unsupported.append(f"{name} (SM {major}.{minor})")
+                continue
             devices.append({
                 "device": f"cuda:{index}",
-                "name": str(props.name),
+                "name": name,
                 "total_memory": int(props.total_memory),
-                "capability": f"{props.major}.{props.minor}",
+                "capability": f"{major}.{minor}",
             })
-        return devices, f"PyTorch {torch.__version__} · CUDA runtime {torch.version.cuda or 'unknown'}"
+        status = f"PyTorch {torch.__version__} · CUDA runtime {torch.version.cuda or 'unknown'}"
+        if unsupported:
+            status += "; unsupported pre-Turing GPU(s) skipped: " + ", ".join(unsupported)
+        if not devices and unsupported:
+            status = "No supported GPU. PyTorch 2.15 CUDA 13.2 requires NVIDIA Turing (SM 7.5) or newer. Found: " + ", ".join(unsupported)
+        return devices, status
     except Exception as exc:
         logger.exception("CUDA device discovery failed")
         return [], f"CUDA device discovery failed: {exc}"
