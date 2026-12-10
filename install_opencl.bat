@@ -39,7 +39,7 @@ if not exist "%OPENCL_ENV%\python.exe" (
     echo Removing pip Qt bindings to prevent a mixed Qt DLL runtime...
     "%OPENCL_ENV%\python.exe" -m pip uninstall -y PySide6 PySide6-Essentials PySide6-Addons shiboken6
     if errorlevel 1 goto OPENCL_INSTALL_ERROR
-    "%MICROMAMBA_EXE%" install --yes --root-prefix "%MICROMAMBA_ROOT_PREFIX%" --prefix "%OPENCL_ENV%" --channel conda-forge pyside6
+    "%MICROMAMBA_EXE%" install --yes --force-reinstall --root-prefix "%MICROMAMBA_ROOT_PREFIX%" --prefix "%OPENCL_ENV%" --channel conda-forge pyside6
     if errorlevel 1 goto OPENCL_INSTALL_ERROR
 )
 
