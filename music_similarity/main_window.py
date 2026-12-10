@@ -5,7 +5,7 @@ import logging
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QDir, QModelIndex, QTimer, Signal, QUrl
+from PySide6.QtCore import Qt, QDir, QEvent, QModelIndex, QTimer, Signal, QUrl
 from PySide6.QtGui import QAction, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QFileSystemModel, QHBoxLayout, QLabel,
@@ -323,6 +323,13 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
         header.sectionResized.connect(self._on_file_column_resized)
+        # The viewport becomes narrower when Qt shows the vertical scrollbar.
+        # Watch both geometry changes and row-range changes so the columns are
+        # recalculated after the scrollbar's visibility has settled.
+        self.files_view.viewport().installEventFilter(self)
+        self.files_view.verticalScrollBar().rangeChanged.connect(
+            self._schedule_balance_file_columns
+        )
         self.files_view.setToolTip(tr("resize_columns_tip", self.language))
         self._apply_fixed_file_columns()
         QTimer.singleShot(0, self._balance_file_columns)
@@ -352,16 +359,51 @@ class MainWindow(QMainWindow):
         header.resizeSection(2, format_width)
         header.resizeSection(3, duration_width)
 
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            getattr(self, "files_view", None) is not None
+            and watched is self.files_view.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            self._schedule_balance_file_columns()
+        return super().eventFilter(watched, event)
+
+    def _schedule_balance_file_columns(self, *_args) -> None:
+        # Defer until QAbstractScrollArea has finished showing/hiding scrollbars
+        # and has assigned the final viewport geometry.
+        QTimer.singleShot(0, self._balance_file_columns)
+
     def _balance_file_columns(self) -> None:
         if not hasattr(self, "files_view"):
             return
-        viewport_width = self.files_view.viewport().width()
-        remaining = max(220, viewport_width - self.file_format_width - self.file_duration_width)
+        # QTableView.viewport() already excludes the visible vertical scrollbar.
+        # Recompute on viewport resize so that this width is always current.
+        viewport_width = max(0, self.files_view.viewport().width())
+        preferred_fixed_width = self.file_format_width + self.file_duration_width
+
+        # Keep the fixed columns at their preferred widths when possible. In a
+        # very narrow pane, shrink them proportionally rather than forcing the
+        # variable columns to overflow the viewport.
+        if preferred_fixed_width > viewport_width and preferred_fixed_width > 0:
+            format_width = int(viewport_width * self.file_format_width / preferred_fixed_width)
+            duration_width = viewport_width - format_width
+        else:
+            format_width = self.file_format_width
+            duration_width = self.file_duration_width
+
+        header = self.files_view.horizontalHeader()
+        self._adjusting_file_columns = True
+        if header.sectionSize(2) != format_width:
+            header.resizeSection(2, format_width)
+        if header.sectionSize(3) != duration_width:
+            header.resizeSection(3, duration_width)
+
+        remaining = max(0, viewport_width - format_width - duration_width)
         ratio = float(self.settings.get("ui", {}).get("file_name_column_ratio", 0.5))
         ratio = min(0.8, max(0.2, ratio))
-        self._adjusting_file_columns = True
-        self.files_view.setColumnWidth(0, int(remaining * ratio))
-        self.files_view.setColumnWidth(1, remaining - int(remaining * ratio))
+        name_width = int(remaining * ratio)
+        self.files_view.setColumnWidth(0, name_width)
+        self.files_view.setColumnWidth(1, remaining - name_width)
         self._adjusting_file_columns = False
 
     def _on_file_column_resized(self, logical_index: int, _old_size: int, _new_size: int) -> None:
