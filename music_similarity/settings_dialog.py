@@ -123,6 +123,31 @@ class SettingsDialog(QDialog):
         duration_form.addRow(combine_label, self.combine)
         analysis_layout.addWidget(duration_group)
 
+        comparison_group = QGroupBox(tr("comparison_filter_group", language))
+        comparison_form = QFormLayout(comparison_group)
+        self.min_similarity_percent = QDoubleSpinBox()
+        self.min_similarity_percent.setRange(0.0, 100.0)
+        self.min_similarity_percent.setDecimals(1)
+        self.min_similarity_percent.setSingleStep(0.1)
+        self.min_similarity_percent.setSuffix(" %")
+        self.min_similarity_percent.setValue(
+            float(settings["comparison_filter"]["min_similarity_percent"])
+        )
+        self.min_similarity_percent.setToolTip(
+            tr("min_similarity_percent_tip", language)
+        )
+        minimum_similarity_label = QLabel(
+            tr("min_similarity_percent", language)
+        )
+        minimum_similarity_label.setToolTip(
+            tr("min_similarity_percent_tip", language)
+        )
+        comparison_form.addRow(
+            minimum_similarity_label,
+            self.min_similarity_percent,
+        )
+        analysis_layout.addWidget(comparison_group)
+
         analysis_note = QLabel(tr("analysis_not_connected", language))
         analysis_note.setWordWrap(True)
         analysis_layout.addWidget(analysis_note)
@@ -314,7 +339,7 @@ class SettingsDialog(QDialog):
             self.language_combo, self.include_subfolders, self.include_symlinks,
             self.recompute_size, self.recompute_mtime, self.use_file_hash,
             self.use_percent, self.max_percent, self.use_seconds, self.max_seconds,
-            self.combine, self.parallel_enabled, self.cpu_workers, self.io_workers, self.gpu_workers,
+            self.combine, self.min_similarity_percent, self.parallel_enabled, self.cpu_workers, self.io_workers, self.gpu_workers,
             self.memory_mode, self.max_ram, self.block_seconds,
             self.compute_mode, self.compute_device, self.allow_cpu_fallback, self.max_vram,
             self.opencl_queues,
@@ -345,6 +370,9 @@ class SettingsDialog(QDialog):
         self.values["duration_filter"]["use_seconds"] = self.use_seconds.isChecked()
         self.values["duration_filter"]["max_seconds"] = self.max_seconds.value()
         self.values["duration_filter"]["combine"] = self.combine.currentText()
+        self.values["comparison_filter"]["min_similarity_percent"] = (
+            round(self.min_similarity_percent.value() * 10.0) / 10.0
+        )
 
         self.values["parallel"]["enabled"] = self.parallel_enabled.isChecked()
         self.values["parallel"]["cpu_workers"] = (
