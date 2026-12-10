@@ -32,10 +32,55 @@ class ComputeDeviceResolutionTests(unittest.TestCase):
             )
 
     def test_explicit_cuda_obeys_fallback_policy(self):
-        with patch("music_similarity.compute_backend.list_cuda_devices", return_value=([], "no device")):
+        with (
+            patch("music_similarity.compute_backend.list_cuda_devices", return_value=([], "no device")),
+            patch("music_similarity.compute_backend.list_opencl_devices", return_value=([], "no OpenCL")),
+        ):
             self.assertEqual(resolve_compute_device({"mode": "cuda", "allow_cpu_fallback": True}), "cpu")
             with self.assertRaisesRegex(RuntimeError, "NVIDIA CUDA was requested"):
                 resolve_compute_device({"mode": "cuda", "allow_cpu_fallback": False})
+
+    def test_auto_uses_opencl_when_no_torch_cuda_device_exists(self):
+        with (
+            patch("music_similarity.compute_backend.list_cuda_devices", return_value=([], "no CUDA")),
+            patch("music_similarity.compute_backend.list_opencl_devices", return_value=([
+                {
+                    "device": "opencl:0:0",
+                    "name": "Radeon GPU",
+                    "backend": "opencl",
+                    "backend_name": "AMD OpenCL",
+                },
+            ], "OpenCL available")),
+        ):
+            self.assertEqual(resolve_compute_device({"mode": "auto"}), "opencl:0:0")
+
+    def test_explicit_opencl_selects_vendor_neutral_gpu(self):
+        with (
+            patch("music_similarity.compute_backend.list_cuda_devices", return_value=([
+                {"device": "cuda:0", "name": "NVIDIA GPU", "backend": "cuda"},
+            ], "CUDA available")),
+            patch("music_similarity.compute_backend.list_opencl_devices", return_value=([
+                {
+                    "device": "opencl:0:0",
+                    "name": "Radeon GPU",
+                    "backend": "opencl",
+                    "backend_name": "AMD OpenCL",
+                },
+            ], "OpenCL available")),
+        ):
+            self.assertEqual(
+                resolve_compute_device({"mode": "opencl", "allow_cpu_fallback": False}),
+                "opencl:0:0",
+            )
+
+    def test_explicit_opencl_falls_back_when_opencl_is_missing(self):
+        with (
+            patch("music_similarity.compute_backend.list_cuda_devices", return_value=([
+                {"device": "cuda:0", "name": "NVIDIA GPU", "backend": "cuda"},
+            ], "CUDA available")),
+            patch("music_similarity.compute_backend.list_opencl_devices", return_value=([], "no OpenCL")),
+        ):
+            self.assertEqual(resolve_compute_device({"mode": "opencl", "allow_cpu_fallback": True}), "cpu")
 
 
 if __name__ == "__main__":

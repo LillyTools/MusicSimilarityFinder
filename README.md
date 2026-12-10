@@ -143,20 +143,35 @@ Python 3.12 이상인지 확인하세요. PyAV는 지원되는 바이너리 패�
 
 파일 지문 추출과 파일 쌍 점수 계산 모두 CPU 프로세스 풀로 분산할 수 있습니다. 각 작업자는 독립 SQLite 연결로 필요한 지문을 읽고, 결과를 저장하는 쓰기 작업은 메인 분석 작업에서 직렬 처리합니다. 처리량은 코덱, 파일 길이, 후보 쌍 수, 저장 장치, CPU, RAM에 따라 달라집니다.
 
-### NVIDIA CUDA GPU 가속
+## GPU 가속 지원
 
-성능 설정의 **연산 모드**에서 자동 또는 NVIDIA GPU(CUDA)를 선택할 수 있습니다. GPU 지원 라이브러리는 기본 설치에 포함되지 않으므로, NVIDIA CUDA GPU를 사용하는 경우 프로젝트 폴더에서 **install_gpu.bat**을 한 번 실행하세요.
+성능 설정의 **연산 모드**에서 자동, CPU, NVIDIA CUDA, OpenCL을 선택할 수 있습니다. GPU 연산은 오디오 지문 추출 과정의 STFT 배치 FFT에 적용됩니다. 오디오 디코딩, 피크 선택, 랜드마크 생성은 CPU에서 수행하고 파일 쌍 비교도 CPU 프로세스 풀로 처리합니다.
 
-- 선택 설치는 PyTorch 2.15.0 CUDA 13.2 Windows 휠을 설치합니다. 기본 install.bat/update.bat에는 GPU 패키지를 넣지 않았으므로 GPU가 없는 PC의 설치 크기와 실행 환경은 그대로 유지됩니다.
-- 현재 CUDA 백엔드는 STFT의 배치 FFT를 GPU에서 계산합니다. 오디오 디코딩, 스펙트럼 피크 선택, 랜드마크 생성은 CPU에서 수행합니다. 파일 간 비교도 CPU에서 수행하며 CPU 프로세스 풀로 병렬화합니다.
-- GPU 연산 단계에서는 한 번에 GPU 한 장만 사용합니다. 멀티 GPU 분산은 아직 구현되지 않았습니다.
-- 자동 모드는 CUDA GPU가 감지되면 GPU FFT를 사용하고, 아니면 CPU로 실행합니다. GPU 오류가 나면 기본 설정에서 해당 파일을 처음부터 CPU로 재분석합니다.
-- VRAM 자동 제한은 현재 여유 메모리에서 여유분을 남기도록 PyTorch 캐싱 할당자를 제한합니다. 다른 프로그램이나 CUDA 문맥이 사용하는 메모리를 완전히 제한하지는 않습니다.
-- PyTorch 2.15 CUDA 13.2 Windows 빌드는 Turing(Compute Capability 7.5) 이후 GPU 아키텍처를 대상으로 합니다. 프로그램은 그보다 오래된 GPU를 지원 장치 목록에서 제외합니다. 호환되지 않는 드라이버에서는 CUDA가 동작하지 않을 수 있으며 CPU 폴백을 사용할 수 있습니다.
+### NVIDIA CUDA GPU
 
-GPU 가속이 실제로 더 빠른지는 파일 길이, 파일 수, GPU, PCIe 전송 비용 등에 따라 다릅니다. 이 단계에서 FFT만 GPU로 옮겼으므로 모든 파일에서 속도 향상을 보장하지 않습니다. 멀티 GPU와 비교 쌍 병렬 처리는 후속 작업입니다.
+NVIDIA CUDA는 기본 Python 환경(`.venv`)에서 기존 선택 설치를 사용합니다.
 
-설치 후 **설정 → 성능 → 연산 장치**에서 감지된 CUDA 장치와 상태를 확인하세요. 설치/드라이버에 문제가 있으면 **자동** 또는 **CPU만 사용**으로 바꿀 수 있습니다.
+1. `install.bat`으로 기본 환경을 설치합니다.
+2. `install_gpu.bat`을 실행해 PyTorch CUDA를 설치합니다.
+3. `run.bat`으로 실행합니다.
 
+현재 CUDA 백엔드는 STFT 배치 FFT만 GPU에서 수행합니다. 드라이버와 PyTorch CUDA 빌드의 GPU 아키텍처 호환성이 필요합니다.
 
-GPU 설치 참고: [PyTorch 공식 CUDA 설치 안내](https://pytorch.org/get-started/locally/) · [PyTorch 2.15 CUDA 아키텍처/호환성](https://github.com/pytorch/pytorch/blob/main/RELEASE.md)
+### AMD 및 NVIDIA 공통 OpenCL GPU
+
+OpenCL은 그래픽 드라이버가 등록한 OpenCL ICD를 통해 GPU 제조사와 관계없이 장치를 찾습니다. AMD Radeon은 AMD 드라이버의 OpenCL 런타임을, NVIDIA GeForce는 NVIDIA 드라이버의 OpenCL 런타임을 사용합니다. 프로그램은 PyOpenCL로 장치를 찾고 VkFFT로 FFT를 실행합니다.
+
+1. 프로젝트 폴더에서 **install_opencl.bat**을 실행합니다. 별도 Python 3.14 환경(`.venv-opencl`)을 만들고 PyOpenCL과 Windows용 PyVkFFT를 설치합니다.
+2. 설치 후 **run_opencl.bat**으로 실행합니다.
+3. 앱의 설정 → 성능 → 연산 장치에서 **OpenCL GPU 사용 (AMD / NVIDIA)**을 선택하거나 자동 모드를 사용합니다.
+4. OpenCL 환경의 앱 의존성 갱신은 **update_opencl.bat**을 사용합니다. 이 스크립트는 Conda로 설치한 NumPy, PyOpenCL, PyVkFFT를 교체하지 않습니다.
+
+OpenCL은 별도의 CUDA Toolkit이나 ROCm 전체 스택을 요구하지 않지만, 그래픽 드라이버에 작동하는 OpenCL ICD가 등록되어 있어야 합니다. PyOpenCL만 설치하고 OpenCL ICD가 없다면 GPU는 감지되지 않습니다. [PyOpenCL 드라이버 안내](https://documen.tician.de/pyopencl/misc.html)
+
+PyVkFFT는 OpenCL 실수-복소수 FFT와 배치 변환을 지원하며 Windows x64용 Conda-Forge 패키지를 제공합니다. [PyVkFFT 기능 및 설치 안내](https://pyvkfft.readthedocs.io/en/latest/) [Windows 패키지 파일](https://anaconda.org/channels/conda-forge/packages/pyvkfft/files)
+
+자동 모드는 설치된 PyTorch CUDA 장치를 먼저 선택하고, 없으면 OpenCL GPU를 선택합니다. AMD GPU는 OpenCL 경로로 처리됩니다. GPU 오류가 발생하면 기본 설정에서 해당 파일을 처음부터 CPU로 다시 분석합니다.
+
+OpenCL은 드라이버마다 지원 기능과 성능이 다를 수 있습니다. 한 번에 GPU 한 장만 사용합니다. OpenCL 표준에는 공통된 프로세스별 VRAM 할당 상한이 없으므로 고정된 작은 FFT 배치 크기로 작업 메모리를 제한합니다. 실제 속도 향상은 GPU, 드라이버, 파일 길이에 따라 달라집니다.
+
+GPU 설치 참고: [PyTorch 공식 CUDA 설치 안내](https://pytorch.org/get-started/locally/) · [NVIDIA OpenCL](https://developer.nvidia.com/opencl) · [PyOpenCL 드라이버 요구사항](https://documen.tician.de/pyopencl/misc.html)

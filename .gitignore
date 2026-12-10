@@ -4,6 +4,9 @@ __pycache__/
 *.pyd
 .Python
 .venv/
+.venv-opencl/
+.tools/
+.mamba/
 venv/
 env/
 

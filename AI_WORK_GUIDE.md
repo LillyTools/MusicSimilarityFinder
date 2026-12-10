@@ -1105,15 +1105,28 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 
 ## 34. Optional NVIDIA CUDA FFT backend
 
-- The base requirements remain CPU-only. Never add PyTorch to requirements.txt; it is a large optional GPU package with hardware/build-specific wheels.
-- music_similarity/compute_backend.py imports torch lazily. list_cuda_devices() reports only devices that PyTorch can actually access with torch.cuda.is_available().
-- compute.mode supports auto, cpu, and cuda. Auto selects the first usable CUDA device or CPU. Explicit CUDA honors the first configured selected_devices entry and obeys allow_cpu_fallback.
-- CUDA FFT is currently an optional implementation of the batched STFT magnitude operation only. The NumPy peak selection, landmark-pair hash generation, decoder, and pairwise fingerprint comparison remain CPU-side. Do not claim the whole pipeline is GPU accelerated.
-- CUDA mode is restricted to one file worker / one selected GPU at a time to avoid multiple process CUDA contexts and VRAM overcommit. CPU mode retains the configured ProcessPoolExecutor.
-- CudaFftBackend copies bounded frame batches to CUDA, executes torch.fft.rfft, and returns float32 magnitudes to NumPy for existing peak extraction. It applies a best-effort PyTorch allocator fraction based on currently free VRAM and optional max_vram_mb; this is not a hard total-VRAM guarantee.
-- ComputeBackendError identifies accelerator initialization/kernel failures. When allow_cpu_fallback is true, retry that file from the beginning on CPU. Decoder/I/O errors must not be mistaken for accelerator failures or silently retried as CPU tasks.
-- Windows optional install_gpu.bat installs PyTorch 2.15.0 for CUDA 13.2. The 2.15.0 cu132 wheel list includes Windows x64 cp312-cp315; supported CUDA SASS architectures are Turing and newer; list_cuda_devices() filters devices below compute capability 7.5. Do not require a locally installed CUDA Toolkit; users need a compatible NVIDIA driver.
-- There is one selected CUDA device only. Multi-GPU distribution, GPU comparison kernels, and actual performance claims require separate implementation and device benchmarks.
+- The base requirements remain CPU-only. PyTorch is imported lazily; do not make the core requirements depend on a specific GPU vendor.
+- list_cuda_devices() detects a PyTorch CUDA or ROCm device when an optional vendor-specific PyTorch build is installed.
+- compute.mode supports auto, cpu, cuda, and opencl. Auto prefers a usable PyTorch CUDA device, then OpenCL. The selected_devices setting stores the backend-specific device id.
+- CUDA FFT is an optional implementation of the batched STFT magnitude operation only. Peak selection, landmark generation, decoder, and pairwise comparison remain CPU-side.
+- A GPU FFT session uses one file worker and one selected GPU at a time to avoid multiple GPU contexts and VRAM overcommit.
+- CudaFftBackend copies bounded frame batches to the active CUDA/ROCm PyTorch device, executes torch.fft.rfft, and returns float32 magnitudes to NumPy. The allocator limit is best effort, not a hard total-VRAM guarantee.
+- ComputeBackendError identifies accelerator initialization/kernel failures. When allow_cpu_fallback is true, retry that file from the beginning on CPU. Decoder/I/O errors must not be mistaken for accelerator failures.
+- install_gpu.bat remains the optional NVIDIA CUDA PyTorch installer. The base install/update scripts do not install CUDA packages.
+
+## 37. Vendor-neutral OpenCL FFT backend
+
+- OpenCL is provided through the GPU vendor's installed ICD. Do not attempt to install a generic GPU driver from the application.
+- list_opencl_devices() imports pyopencl lazily and enumerates GPU-type devices from every registered OpenCL platform. Device ids use opencl:<platform-index>:<gpu-index>.
+- The OpenCL FFT adapter uses pyopencl.array.to_device() to upload the bounded, windowed frame batch and pyvkfft.fft.rfftn(..., ndim=1) for batched real-to-complex transforms. It copies the half-spectrum back and returns abs() float32 magnitudes to the existing NumPy peak selector.
+- PyVkFFT rfftn uses the final axis as the transform axis when ndim=1, with the other axes treated as batch dimensions. Keep the FFT batch size bounded by _MAX_FFT_BATCH_FRAMES.
+- OpenCL enumeration must not apply NVIDIA SM architecture checks to AMD or Intel devices. Respect the device vendor and report OpenCL/driver versions.
+- The OpenCL adapter initializes one context and queue for one selected device. It has no portable per-process VRAM allocator cap; report this limitation clearly. Memory use is bounded primarily by the fixed small FFT batch.
+- OpenCL initialization/kernel failures use ComputeBackendError and obey allow_cpu_fallback. A file is retried from the beginning on CPU; decoder/I/O errors must not be swallowed as GPU failures.
+- Windows uses an isolated .venv-opencl environment installed by install_opencl.bat through micromamba/conda-forge: Python 3.14, pyopencl, and precompiled pyvkfft 2025.1.1 for win-64. Then install app requirements using pip without forcing upgrades to Conda-provided NumPy, PyOpenCL, or PyVkFFT.
+- run_opencl.bat launches the application from .venv-opencl; update_opencl.bat updates only application dependencies and leaves the Conda-managed OpenCL stack unchanged.
+- The user's AMD/NVIDIA driver must register a working OpenCL ICD. If PyOpenCL installs but cl.get_platforms() finds no platforms, keep CPU mode available and explain the vendor-driver/ICD requirement.
+- Hardware-free tests mock pyopencl and pyvkfft and compare adapter magnitudes against numpy.fft.rfft. Real AMD and NVIDIA execution and performance still require device validation.
 
 
 ## 35. CPU-parallel pair comparison
