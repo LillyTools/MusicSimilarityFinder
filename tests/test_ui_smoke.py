@@ -5,11 +5,12 @@ import copy
 import os
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolBar
 
 from music_similarity.i18n import resolve_language, tr
 from music_similarity.main_window import MainWindow
@@ -45,6 +46,48 @@ class UiSmokeTests(unittest.TestCase):
             self.assertGreater(window.files_view.columnWidth(2), 0)
             self.assertGreater(window.files_view.columnWidth(3), 0)
             self.assertEqual(window.files_model.headers()[2], "Format")
+            self.assertEqual(len(window.findChildren(QToolBar)), 1)
+            toolbar_texts = [
+                action.text() for action in window.main_toolbar.actions()
+                if not action.isSeparator() and action.text()
+            ]
+            self.assertEqual(
+                toolbar_texts,
+                ["Start Scan", "Pause", "Stop", "Settings", "About"],
+            )
+            self.assertEqual(window.other_button.text(), "More")
+            self.assertFalse(window.menuBar().isVisible())
+            window.close()
+            self.app.processEvents()
+
+    def test_scan_switches_to_folder_tab_and_populates_audio_list(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = Path(temp_dir) / "sample.wav"
+            with wave.open(str(audio_path), "wb") as audio_file:
+                audio_file.setnchannels(1)
+                audio_file.setsampwidth(2)
+                audio_file.setframerate(8000)
+                audio_file.writeframes(bytes(1600))
+
+            settings["folders"] = [temp_dir]
+            settings["ui"]["last_tab"] = 1
+            window = MainWindow(settings, Path(temp_dir) / "settings.json")
+            window.show()
+            self.app.processEvents()
+            self.assertEqual(window.tabs.currentIndex(), 1)
+
+            window.start_scan()
+            self.assertEqual(window.tabs.currentWidget(), window.folder_tab)
+            worker = window.worker
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.wait(5000), "Scanner did not finish in time")
+            self.app.processEvents()
+
+            self.assertEqual(window.files_model.rowCount(), 1)
+            row = window.files_model.record_at(0)
+            self.assertEqual(row["name"], "sample.wav")
             window.close()
             self.app.processEvents()
 

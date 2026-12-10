@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QFileSystemModel, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
     QStatusBar, QTabWidget, QTableView, QTreeView, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit, QToolBar, QSizePolicy,
+    QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit, QToolBar, QMenu, QToolButton,
 )
 
 from .i18n import resolve_language, tr
@@ -149,40 +149,35 @@ class MainWindow(QMainWindow):
         self._retranslate_actions()
 
     def _build_ui(self) -> None:
-        self.file_menu = self.menuBar().addMenu("")
-        self.file_menu.addAction(self.action_add_folder)
-        self.file_menu.addSeparator()
-        self.file_menu.addAction(self.action_exit)
+        # Keep every primary command on one fixed top row. The menu bar and
+        # separate right toolbar are intentionally not used.
+        self.menuBar().hide()
 
-        self.search_menu = self.menuBar().addMenu("")
-        self.search_menu.addAction(self.action_start)
-        self.search_menu.addAction(self.action_pause)
-        self.search_menu.addAction(self.action_stop)
-
-        self.help_menu = self.menuBar().addMenu("")
-        self.help_menu.addAction(self.action_about)
-
-        self.main_toolbar = QToolBar(self)
+        self.main_toolbar = QToolBar(tr("toolbar_main", self.language), self)
+        self.main_toolbar.setObjectName("mainCommandToolbar")
         self.main_toolbar.setMovable(False)
         self.main_toolbar.setFloatable(False)
-        self.main_toolbar.addAction(self.action_add_folder)
-        self.main_toolbar.addSeparator()
+        self.main_toolbar.setAllowedAreas(Qt.ToolBarArea.TopToolBarArea)
+        self.main_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.main_toolbar.addAction(self.action_start)
         self.main_toolbar.addAction(self.action_pause)
         self.main_toolbar.addAction(self.action_stop)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.main_toolbar)
+        self.main_toolbar.addSeparator()
+        self.main_toolbar.addAction(self.action_settings)
+        self.main_toolbar.addAction(self.action_about)
+        self.main_toolbar.addSeparator()
 
-        # A separate right-side toolbar keeps settings away from the repeated
-        # File/Search menu commands while retaining quick access.
-        self.right_toolbar = QToolBar(self)
-        self.right_toolbar.setMovable(False)
-        self.right_toolbar.setFloatable(False)
-        self.right_toolbar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.right_toolbar.addWidget(spacer)
-        self.right_toolbar.addAction(self.action_settings)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.right_toolbar)
+        self.other_menu = QMenu(self)
+        self.other_menu.addAction(self.action_add_folder)
+        self.other_menu.addSeparator()
+        self.other_menu.addAction(self.action_exit)
+        self.other_button = QToolButton(self)
+        self.other_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.other_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.other_button.setMenu(self.other_menu)
+        self.main_toolbar.addWidget(self.other_button)
+
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.main_toolbar)
 
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
@@ -365,6 +360,7 @@ class MainWindow(QMainWindow):
         self.action_settings.setText(tr("settings", language))
         self.action_exit.setText(tr("exit", language))
         self.action_about.setText(tr("about", language))
+        self.other_button.setText(tr("other", language))
         self.action_add_folder.setToolTip(tr("folder_drop_tooltip", language))
         self.action_start.setToolTip(tr("start_scan", language))
         self.action_pause.setToolTip(tr("resume" if self.paused else "pause", language))
@@ -374,11 +370,8 @@ class MainWindow(QMainWindow):
     def _retranslate_ui(self) -> None:
         language = self.language
         self.setWindowTitle(tr("app_title", language))
-        self.file_menu.setTitle(tr("menu_file", language))
-        self.search_menu.setTitle(tr("menu_search", language))
-        self.help_menu.setTitle(tr("menu_help", language))
         self.main_toolbar.setWindowTitle(tr("toolbar_main", language))
-        self.right_toolbar.setWindowTitle(tr("toolbar_right", language))
+        self.other_button.setText(tr("other", language))
         self.tabs.setTabText(0, tr("tab_folders", language))
         self.tabs.setTabText(1, tr("tab_results", language))
         self.tabs.setTabText(2, tr("tab_analysis", language))
@@ -531,6 +524,9 @@ class MainWindow(QMainWindow):
             )
             return
 
+        # The file list lives on the Folders tab. Always reveal it when a
+        # scan starts, even when the previous session ended on Results/Analysis.
+        self.tabs.setCurrentWidget(self.folder_tab)
         self.files_model.clear()
         self.scanning = True
         self.paused = False

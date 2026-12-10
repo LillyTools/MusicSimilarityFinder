@@ -620,14 +620,14 @@ RAM과 VRAM은 별도의 예산으로 관리한다.
 
 ### 실행 방법 (Windows)
 
-저장소 루트의 run.bat을 더블클릭한다.
+처음 설치할 때는 저장소 루트의 `install.bat`을 한 번 실행한다.
 
 - Python 3.11 이상이 필요하다.
-- run.bat은 Python Launcher 또는 PATH의 Python을 찾아 .venv 가상환경을 만든다.
-- requirements.txt에 적힌 라이브러리를 자동 설치/확인한다.
-- 그 다음 app.py를 실행한다.
-- 최초 실행 시 인터넷 연결이 필요하다.
-- 앱 설정은 저장소가 아닌 사용자 데이터 폴더에 저장한다. Windows에서는 기본적으로 %LOCALAPPDATA% 아래의 LillyTools/MusicSimilarityFinder 폴더를 사용한다.
+- `install.bat`은 `.venv` 가상환경을 만들고 `requirements.txt`의 라이브러리를 설치한다.
+- 라이브러리 버전 갱신은 별도의 `update.bat`을 실행한다.
+- 평소 프로그램 실행은 `run.bat`만 사용한다. `run.bat`은 설치/업데이트를 수행하지 않고 이미 준비된 가상환경으로 `app.py`만 실행한다.
+- 최초 설치 및 라이브러리 업데이트에는 인터넷 연결이 필요하다.
+- 앱 설정은 저장소가 아닌 사용자 데이터 폴더에 저장한다. Windows에서는 기본적으로 `%LOCALAPPDATA%\LillyTools\MusicSimilarityFinder`를 사용한다.
 
 수동 실행이 필요하면 다음 명령을 사용한다.
 
@@ -639,7 +639,7 @@ py -3.12 -m venv .venv
 
 ### 구현 완료
 
-- run.bat 기반 가상환경 생성 및 라이브러리 자동 설치
+- install.bat으로 가상환경/라이브러리를 설치하고, update.bat으로 라이브러리를 갱신하며, run.bat은 프로그램만 실행
 - PySide6 데스크톱 메인 창
 - Similarity 스타일의 Folders / Results: Audio / Analysis 탭
 - 폴더 탐색 트리와 여러 검색 폴더 목록
@@ -675,6 +675,8 @@ py -3.12 -m venv .venv
 ~~~text
 MusicSimilarityFinder/
 ├─ app.py
+├─ install.bat
+├─ update.bat
 ├─ run.bat
 ├─ requirements.txt
 ├─ music_similarity/
@@ -696,7 +698,7 @@ MusicSimilarityFinder/
 - 폴더 트리, 검색 대상 폴더 목록 및 메인 창은 Windows 탐색기에서 폴더를 끌어다 놓아 검색 대상으로 추가할 수 있다.
 - 설정 항목에는 기능 설명, 적용 범위 및 아직 분석 엔진에 연결되지 않은 옵션인지 알려주는 툴팁을 표시한다.
 - 프로그램 언어는 기본적으로 운영체제 로캘을 자동 감지한다. 한국어/영어를 직접 선택할 수도 있다.
-- 상단 메뉴는 파일/검색/도움말로 단순화하고, 작업 도구 모음과 설정 도구 모음을 분리한다. 설정 도구 모음은 우측에 배치한다.
+- 상단은 한 줄 도구 모음만 사용한다. 왼쪽부터 검사 시작/일시정지/중지, 구분선, 설정/프로그램 정보/기타 순서로 배치하며 폴더 추가와 종료는 기타 메뉴에 둔다. 별도 메뉴바나 우측 도구 모음은 사용하지 않는다.
 - 파일 목록은 파일명과 폴더 경로 열에 기본적으로 남은 공간을 반씩 배분하며, 사용자가 열 경계를 드래그해 폭을 조절할 수 있다.
 - 형식 열은 5글자, 재생시간 열은 HH:MM:SS 8글자 기준 너비로 고정한다.
 - 재생시간은 시:분:초 형식으로 표시한다.
