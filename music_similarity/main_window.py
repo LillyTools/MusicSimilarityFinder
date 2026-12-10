@@ -1523,7 +1523,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(tr("settings_saved", self.language), 4000)
 
-    def show_about(self) -> None:
+    def _create_about_dialog(self) -> QDialog:
         dialog = QDialog(self)
         dialog.setWindowTitle(tr("about", self.language))
         dialog.setMinimumWidth(440)
@@ -1544,7 +1544,10 @@ class MainWindow(QMainWindow):
             ok_button.setText(tr("ok", self.language))
         buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
-        dialog.exec()
+        return dialog
+
+    def show_about(self) -> None:
+        self._create_about_dialog().exec()
 
     def _save_settings(self) -> None:
         try:

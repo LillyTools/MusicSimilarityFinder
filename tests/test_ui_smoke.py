@@ -92,17 +92,7 @@ class UiSmokeTests(unittest.TestCase):
         settings["ui"]["language"] = "ko"
         with tempfile.TemporaryDirectory() as temp_dir:
             window = MainWindow(settings, Path(temp_dir) / "settings.json")
-            captured_dialogs = []
-
-            def capture_dialog(dialog):
-                captured_dialogs.append(dialog)
-                return QDialog.DialogCode.Accepted
-
-            with patch.object(QDialog, "exec", autospec=True, side_effect=capture_dialog):
-                window.show_about()
-
-            self.assertEqual(len(captured_dialogs), 1)
-            dialog = captured_dialogs[0]
+            dialog = window._create_about_dialog()
             browser = dialog.findChild(QTextBrowser, "aboutContent")
             self.assertIsNotNone(browser)
             self.assertTrue(browser.openExternalLinks())
@@ -110,6 +100,7 @@ class UiSmokeTests(unittest.TestCase):
             buttons = dialog.findChild(QDialogButtonBox, "aboutButtons")
             self.assertIsNotNone(buttons)
             self.assertEqual(buttons.button(QDialogButtonBox.StandardButton.Ok).text(), "확인")
+            dialog.close()
             window.close()
 
     def test_result_selection_updates_a_b_playback_labels(self):
