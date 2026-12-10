@@ -161,11 +161,11 @@ NVIDIA CUDA는 기본 Python 환경(`.venv`)에서 기존 선택 설치를 사�
 
 OpenCL은 그래픽 드라이버가 등록한 OpenCL ICD를 통해 GPU 제조사와 관계없이 장치를 찾습니다. AMD Radeon은 AMD 드라이버의 OpenCL 런타임을, NVIDIA GeForce는 NVIDIA 드라이버의 OpenCL 런타임을 사용합니다. 프로그램은 PyOpenCL로 장치를 찾고 VkFFT로 FFT를 실행합니다.
 
-1. 프로젝트 폴더에서 **install_opencl.bat**을 실행합니다. 별도 Python 3.14 환경(`.venv-opencl`)을 만들고 PyOpenCL과 Windows용 PyVkFFT를 설치합니다.
+1. 프로젝트 폴더에서 **install_opencl.bat**을 실행합니다. 별도 Python 3.14 환경(`.venv-opencl`)을 만들고 PyOpenCL과 PyVkFFT를 설치합니다. PySide6와 Qt 런타임도 Conda-forge에서 함께 설치해 Qt DLL 버전 충돌을 방지합니다.
 2. 설치 후 **run_opencl.bat**으로 실행합니다.
 3. 앱의 설정 → 성능 → 연산 장치에서 **OpenCL GPU 사용 (AMD / NVIDIA)**을 선택하거나 자동 모드를 사용합니다.
 4. GPU가 보이지 않으면 **check_opencl.bat**을 실행해 OpenCL 플랫폼과 장치 목록을 확인합니다. 이 도구는 `.venv-opencl`을 직접 사용하므로 일반 `run.bat` 환경과 혼동하지 않습니다.
-4. OpenCL 환경의 앱 의존성 갱신은 **update_opencl.bat**을 사용합니다. 이 스크립트는 Conda로 설치한 NumPy, PyOpenCL, PyVkFFT를 교체하지 않습니다.
+5. OpenCL 환경의 앱 의존성 갱신은 **update_opencl.bat**을 사용합니다. 이 스크립트는 Conda로 설치한 Qt, NumPy, PyOpenCL, PyVkFFT를 교체하지 않습니다.
 
 OpenCL은 별도의 CUDA Toolkit이나 ROCm 전체 스택을 요구하지 않지만, 그래픽 드라이버에 작동하는 OpenCL ICD가 등록되어 있어야 합니다. PyOpenCL만 설치하고 OpenCL ICD가 없다면 GPU는 감지되지 않습니다. [PyOpenCL 드라이버 안내](https://documen.tician.de/pyopencl/misc.html)
 
