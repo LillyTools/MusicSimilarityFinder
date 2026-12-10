@@ -301,6 +301,58 @@ class AudioIndexStoreTests(unittest.TestCase):
             self.assertIn("file_revision_high", results[0])
             self.assertAlmostEqual(results[0]["similarity_score"], 0.8)
 
+    def test_minimum_similarity_filter_only_limits_displayed_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "a.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "b.wav"), "duration_seconds": 20.2},
+                {"path": str(root / "c.wav"), "duration_seconds": 20.4},
+                {"path": str(root / "d.wav"), "duration_seconds": 20.6},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            store.enqueue_duration_candidates(ids, options, fingerprint_version="score-filter-v1")
+            jobs = list(store.iter_pending_comparison_jobs(
+                ids,
+                candidate_version=store.comparison_version(options, "score-filter-v1"),
+            ))
+            self.assertEqual(len(jobs), 6)
+            for job, score in zip(jobs, (0.8, 0.804, 0.805, 0.9, 0.999, 1.0)):
+                store.save_comparison_result(
+                    comparison_id=job["comparison_id"],
+                    file_id_low=job["file_id_low"],
+                    file_id_high=job["file_id_high"],
+                    file_revision_low=job["file_revision_low"],
+                    file_revision_high=job["file_revision_high"],
+                    fingerprint_version="score-filter-v1",
+                    similarity_score=score,
+                    coverage_low=0.9,
+                    coverage_high=0.9,
+                    matched_landmarks=100,
+                    alignment_offset_seconds=0.0,
+                )
+
+            all_results = store.list_comparison_results(
+                fingerprint_version="score-filter-v1",
+            )
+            filtered = store.list_comparison_results(
+                fingerprint_version="score-filter-v1",
+                min_similarity_percent=80.5,
+            )
+            self.assertEqual(len(all_results), 6)
+            self.assertEqual(len(filtered), 4)
+            self.assertTrue(all(row["similarity_score"] >= 0.805 for row in filtered))
+            # Filtering the view must not delete the saved results or their cache.
+            self.assertEqual(store.count_comparison_results(), 6)
+            self.assertEqual(store.count_comparison_jobs("completed"), 6)
+
     def test_completed_pair_cache_is_reused_across_candidate_filter_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
