@@ -12,8 +12,11 @@ class ComputeDeviceResolutionTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "music_similarity" / "compute_backend.py"
         text = source.read_text(encoding="utf-8")
         self.assertEqual(text.count("def performance_stats("), 2)
+        self.assertEqual(text.count("def last_call_stats("), 2)
         self.assertIn("_performance_frames += int(frames.shape[0])", text)
-        self.assertIn("_performance_seconds += perf_counter() - started", text)
+        self.assertIn("_performance_lock_wait_seconds += lock_wait_seconds", text)
+        self.assertIn("_performance_attempts += 1", text)
+        self.assertIn('"service_seconds": self._performance_seconds', text)
 
     def test_auto_returns_all_native_cuda_devices(self):
         devices = [
