@@ -1086,10 +1086,11 @@ class FingerprintComparisonWorker(QThread):
                             gpu_stage_seconds,
                             aggregate_activity,
                         )
+                    decode_demux = float(decoder_metrics_total.get("decoder_demux_seconds", 0.0))
                     decode_packet = float(decoder_metrics_total.get("decoder_packet_decode_seconds", 0.0))
                     decode_resample = float(decoder_metrics_total.get("decoder_resample_seconds", 0.0))
                     decode_buffer = float(decoder_metrics_total.get("decoder_buffer_seconds", 0.0))
-                    decode_active = decode_packet + decode_resample + decode_buffer
+                    decode_active = decode_demux + decode_packet + decode_resample + decode_buffer
                     input_samples = int(decoder_metrics_total.get("decoder_samples", 0))
                     fft_calls = int(fingerprint_metrics_total.get("fft_calls", 0))
                     fft_frames = int(fingerprint_metrics_total.get("fft_frames", 0))
@@ -1101,8 +1102,11 @@ class FingerprintComparisonWorker(QThread):
                     final_landmarks = int(fingerprint_metrics_total.get("final_landmarks", 0))
                     stage_wall_seconds = max(1e-9, perf_counter() - gpu_stage_started)
                     logger.info(
-                        "Fingerprint stage counts: profiled_files=%d | decoded_samples=%d | decoded_blocks=%d | fft_calls=%d | fft_frames=%d | avg_batch=%.1f | peak_frames=%d | landmark_candidates=%d | final_landmarks=%d",
+                        "Fingerprint stage counts: profiled_files=%d | packets=%d | invalid_packets=%d | decoded_frames=%d | decoded_samples=%d | decoded_blocks=%d | fft_calls=%d | fft_frames=%d | avg_batch=%.1f | peak_frames=%d | landmark_candidates=%d | final_landmarks=%d",
                         fingerprint_profile_files,
+                        int(decoder_metrics_total.get("decoder_packets", 0)),
+                        int(decoder_metrics_total.get("decoder_invalid_packets", 0)),
+                        int(decoder_metrics_total.get("decoder_frames", 0)),
                         input_samples,
                         int(decoder_metrics_total.get("decoder_blocks", 0)),
                         fft_calls,
@@ -1113,11 +1117,13 @@ class FingerprintComparisonWorker(QThread):
                         final_landmarks,
                     )
                     logger.info(
-                        "Fingerprint stage time (summed per-file worker time): packet_decode=%.2fs | resample=%.2fs | decoder_buffer=%.2fs | input_wait=%.2fs | frame_prepare=%.2fs | batch_prepare=%.2fs | FFT_call=%.2fs | peak_extract=%.2fs | landmark_build=%.2fs | finalize=%.2fs | DB_write=%.2fs | per_file_wall_sum=%.2fs",
+                        "Fingerprint stage time (summed per-file worker time): demux=%.2fs | packet_decode=%.2fs | resample=%.2fs | decoder_buffer=%.2fs | input_wait=%.2fs | setup=%.2fs | frame_prepare=%.2fs | batch_prepare=%.2fs | FFT_call=%.2fs | peak_extract=%.2fs | landmark_build=%.2fs | finalize=%.2fs | DB_write=%.2fs | per_file_wall_sum=%.2fs",
+                        decode_demux,
                         decode_packet,
                         decode_resample,
                         decode_buffer,
                         float(fingerprint_metrics_total.get("input_wait_seconds", 0.0)),
+                        float(fingerprint_metrics_total.get("setup_seconds", 0.0)),
                         float(fingerprint_metrics_total.get("buffer_prepare_seconds", 0.0)),
                         float(fingerprint_metrics_total.get("batch_prepare_seconds", 0.0)),
                         fft_seconds,
