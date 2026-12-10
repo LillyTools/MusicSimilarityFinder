@@ -139,7 +139,31 @@ class OpenClFftAdapterTests(unittest.TestCase):
         self.assertEqual(len(results), 4)
         for result in results:
             self.assertEqual(result.shape, (8, 129))
+        stats = backend.performance_stats()
+        self.assertEqual(stats["calls"], 4)
+        self.assertEqual(stats["attempts"], 4)
+        self.assertEqual(stats["failures"], 0)
+        self.assertEqual(stats["frames"], 32)
+        self.assertEqual(stats["attempted_frames"], 32)
+        self.assertGreaterEqual(stats["lock_wait_seconds"], 0.0)
+        self.assertGreaterEqual(stats["service_seconds"], 0.0)
 
+
+    def test_failed_fft_attempt_is_counted_separately_from_successful_calls(self):
+        patcher, _ = self._install_fake_modules()
+        with patcher:
+            backend = OpenClFftBackend("opencl:0:0")
+            backend.rfftn = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("mock failure"))
+            samples = np.ones((3, 256), dtype=np.float32)
+            window = np.hanning(256).astype(np.float32)
+            with self.assertRaisesRegex(Exception, "OpenCL FFT failed"):
+                backend.magnitudes(samples, window)
+
+        stats = backend.performance_stats()
+        self.assertEqual(stats["calls"], 0)
+        self.assertEqual(stats["attempts"], 1)
+        self.assertEqual(stats["failures"], 1)
+        self.assertEqual(stats["attempted_frames"], 3)
 
     def test_multiple_gpu_backends_create_independent_contexts_and_queues(self):
         patcher, _ = self._install_fake_modules()
