@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from threading import Event
 from typing import Iterable
@@ -27,7 +27,8 @@ _DEFAULT_PEAKS_PER_FRAME = 5
 _TARGET_FRAME_DELTAS = (2, 4, 7)
 _MAX_ANCHOR_PEAKS = 4
 _MAX_TARGET_PEAKS = 2
-_MAX_FFT_BATCH_FRAMES = 32
+# Larger batches reduce GPU transfer/launch/synchronization overhead while remaining bounded.
+_MAX_FFT_BATCH_FRAMES = 512
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,65 @@ def _frame_peaks(
     return [int(value) for value in candidates]
 
 
+def _frame_peaks_batch(
+    magnitudes: np.ndarray,
+    *,
+    min_bin: int,
+    max_bin: int,
+    peak_count: int,
+) -> np.ndarray:
+    """Vectorized local-peak selection for one FFT batch.
+
+    Returns a fixed-width int32 matrix; unused slots contain -1. Keeping the
+    frame dimension together reduces Python/GIL overhead between GPU batches.
+    """
+    rows = np.asarray(magnitudes, dtype=np.float32)
+    if rows.ndim != 2:
+        raise ValueError("magnitudes must be a 2D frame batch")
+    output = np.full((rows.shape[0], max(0, int(peak_count))), -1, dtype=np.int32)
+    if rows.shape[0] == 0 or output.shape[1] == 0 or rows.shape[1] <= min_bin + 2:
+        return output
+
+    upper = min(int(max_bin), rows.shape[1] - 1)
+    if upper <= min_bin:
+        return output
+
+    frame_values = rows[:, 1:upper]
+    local = (
+        (frame_values > rows[:, :upper - 1])
+        & (frame_values >= rows[:, 2:upper + 1])
+    )
+    bins = np.arange(1, upper, dtype=np.int32)
+    candidate_mask = local & (bins[None, :] >= int(min_bin))
+    strengths = np.where(candidate_mask, frame_values, 0.0)
+    maxima = np.max(strengths, axis=1)
+    valid_rows = np.isfinite(maxima) & (maxima >= 1e-5)
+    eligible = (
+        candidate_mask
+        & valid_rows[:, None]
+        & (frame_values >= maxima[:, None] * 0.015)
+    )
+    scored = np.where(eligible, frame_values, -np.inf)
+
+    selected_count = min(output.shape[1], scored.shape[1])
+    chosen = np.argpartition(
+        scored,
+        -selected_count,
+        axis=1,
+    )[:, -selected_count:]
+    selected_strengths = np.take_along_axis(scored, chosen, axis=1)
+    order = np.argsort(selected_strengths, axis=1)[:, ::-1]
+    chosen = np.take_along_axis(chosen, order, axis=1)
+    selected_strengths = np.take_along_axis(selected_strengths, order, axis=1)
+    chosen_bins = chosen.astype(np.int32, copy=False) + 1
+    output[:, :selected_count] = np.where(
+        np.isfinite(selected_strengths),
+        chosen_bins,
+        -1,
+    )
+    return output
+
+
 def extract_audio_fingerprint(
     audio_blocks: Iterable,
     *,
@@ -184,42 +244,14 @@ def extract_audio_fingerprint(
     min_bin = max(2, int(round(35.0 * fft_size / sample_rate)))
     max_bin = min(fft_size // 2 - 1, int(max_frequency_hz * fft_size / sample_rate))
 
-    # Landmark generation needs only the previous seven frames. Retain a
-    # small rolling window rather than every frame's peaks for a long track.
-    peak_history: deque[tuple[int, list[int]]] = deque(
-        maxlen=max(_TARGET_FRAME_DELTAS) + 1
-    )
+    # Landmark generation needs only the previous seven frames. Keep a
+    # fixed-width rolling peak matrix so each FFT batch can be post-processed
+    # with NumPy array operations instead of nested Python loops.
+    peak_history = np.empty((0, _DEFAULT_PEAKS_PER_FRAME), dtype=np.int32)
     hashes = array("I")
     positions = array("I")
     frame_count = 0
     tail = np.empty(0, dtype=np.float32)
-
-    def append_frame_peaks(current_peaks: list[int]) -> None:
-        nonlocal frame_count
-        current_index = frame_count
-        for delta in _TARGET_FRAME_DELTAS:
-            anchor_index = current_index - delta
-            if anchor_index < 0:
-                continue
-            anchor_peaks = next(
-                (
-                    peaks for index, peaks in reversed(peak_history)
-                    if index == anchor_index
-                ),
-                [],
-            )
-            if not anchor_peaks or not current_peaks:
-                continue
-            for anchor_bin in anchor_peaks[:_MAX_ANCHOR_PEAKS]:
-                anchor_group = min(1023, anchor_bin // 2)
-                for target_bin in current_peaks[:_MAX_TARGET_PEAKS]:
-                    target_group = min(1023, target_bin // 2)
-                    # 10 bits per frequency group and 8 bits for frame delta.
-                    landmark_hash = (anchor_group << 18) | (target_group << 8) | delta
-                    hashes.append(landmark_hash)
-                    positions.append(anchor_index)
-        peak_history.append((current_index, current_peaks))
-        frame_count += 1
 
     for block in audio_blocks:
         if cancel_event is not None and cancel_event.is_set():
@@ -268,15 +300,67 @@ def extract_audio_fingerprint(
                         spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
                     else:
                         spectra = fft_backend.magnitudes(frame_batch, window)
-                    for row in spectra:
-                        append_frame_peaks(
-                            _frame_peaks(
-                                row,
-                                min_bin=min_bin,
-                                max_bin=max_bin,
-                                peak_count=_DEFAULT_PEAKS_PER_FRAME,
-                            )
+                    current_peaks = _frame_peaks_batch(
+                        spectra,
+                        min_bin=min_bin,
+                        max_bin=max_bin,
+                        peak_count=_DEFAULT_PEAKS_PER_FRAME,
+                    )
+                    combined_peaks = (
+                        np.concatenate((peak_history, current_peaks), axis=0)
+                        if peak_history.shape[0]
+                        else current_peaks
+                    )
+                    history_count = int(peak_history.shape[0])
+                    base_frame = frame_count - history_count
+                    combined_count = int(combined_peaks.shape[0])
+
+                    # Only emit landmarks whose target frame belongs to this
+                    # newly processed batch. Earlier targets were emitted by
+                    # the preceding batch already.
+                    for delta in _TARGET_FRAME_DELTAS:
+                        anchor_start = max(0, history_count - delta)
+                        anchor_stop = combined_count - delta
+                        if anchor_stop <= anchor_start:
+                            continue
+                        anchors = combined_peaks[
+                            anchor_start:anchor_stop, :_MAX_ANCHOR_PEAKS
+                        ]
+                        targets = combined_peaks[
+                            anchor_start + delta:anchor_stop + delta,
+                            :_MAX_TARGET_PEAKS,
+                        ]
+                        valid = (
+                            (anchors[:, :, None] >= 0)
+                            & (targets[:, None, :] >= 0)
                         )
+                        if not np.any(valid):
+                            continue
+                        anchor_groups = np.minimum(1023, anchors // 2)
+                        target_groups = np.minimum(1023, targets // 2)
+                        batch_hashes = (
+                            (anchor_groups[:, :, None] << 18)
+                            | (target_groups[:, None, :] << 8)
+                            | int(delta)
+                        )
+                        anchor_frames = np.arange(
+                            base_frame + anchor_start,
+                            base_frame + anchor_stop,
+                            dtype=np.uint32,
+                        )
+                        batch_positions = np.broadcast_to(
+                            anchor_frames[:, None, None],
+                            valid.shape,
+                        )
+                        hashes.frombytes(
+                            batch_hashes[valid].astype("<u4", copy=False).tobytes()
+                        )
+                        positions.frombytes(
+                            batch_positions[valid].astype("<u4", copy=False).tobytes()
+                        )
+
+                    frame_count += int(current_peaks.shape[0])
+                    peak_history = combined_peaks[-max(_TARGET_FRAME_DELTAS):].copy()
                 finally:
                     if workspace_reservation is not None:
                         workspace_reservation.release()

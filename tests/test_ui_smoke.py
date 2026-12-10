@@ -47,6 +47,43 @@ class UiSmokeTests(unittest.TestCase):
             self.assertTrue(widget.toolTip(), widget.objectName() or type(widget).__name__)
         dialog.close()
 
+
+    def test_gpu_settings_support_multiple_devices_and_manual_worker_count(self):
+        devices = [
+            {
+                "device": "opencl:0:0",
+                "name": "Integrated Radeon",
+                "backend": "opencl",
+                "backend_name": "AMD OpenCL",
+                "total_memory": 1024 ** 3,
+                "compute_units": 1,
+            },
+            {
+                "device": "opencl:0:1",
+                "name": "Radeon RX 6600",
+                "backend": "opencl",
+                "backend_name": "AMD OpenCL",
+                "total_memory": 8 * 1024 ** 3,
+                "compute_units": 14,
+            },
+        ]
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        with patch(
+            "music_similarity.settings_dialog.list_compute_devices",
+            return_value=(devices, "2 OpenCL GPUs"),
+        ):
+            dialog = SettingsDialog(settings, "en")
+            self.assertEqual(dialog.compute_device.count(), 2)
+            dialog.compute_device.item(1).setCheckState(
+                Qt.CheckState.Unchecked
+            )
+            dialog.gpu_workers.setValue(12)
+            dialog.accept()
+
+        self.assertEqual(dialog.values["parallel"]["gpu_workers"], 12)
+        self.assertEqual(dialog.values["compute"]["selected_devices"], ["opencl:0:0"])
+        self.assertEqual(dialog.values["compute"]["device_selection_version"], 1)
+
     def test_main_window_columns_and_tabs(self):
         settings = copy.deepcopy(DEFAULT_SETTINGS)
         with tempfile.TemporaryDirectory() as temp_dir:

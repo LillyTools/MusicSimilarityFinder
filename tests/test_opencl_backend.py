@@ -24,12 +24,16 @@ class _FakeDevice:
     driver_version = "test-driver"
 
 
+class _FakeSecondDevice(_FakeDevice):
+    name = "Second Fake OpenCL GPU"
+
+
 class _FakePlatform:
     name = "Fake OpenCL platform"
     vendor = "Advanced Micro Devices, Inc."
 
     def get_devices(self, device_type=None):
-        return [_FakeDevice()]
+        return [_FakeDevice(), _FakeSecondDevice()]
 
 
 class _FakeContext:
@@ -135,6 +139,17 @@ class OpenClFftAdapterTests(unittest.TestCase):
         self.assertEqual(len(results), 4)
         for result in results:
             self.assertEqual(result.shape, (8, 129))
+
+
+    def test_multiple_gpu_backends_create_independent_contexts_and_queues(self):
+        patcher, _ = self._install_fake_modules()
+        with patcher:
+            first = OpenClFftBackend("opencl:0:0")
+            second = OpenClFftBackend("opencl:0:1")
+        self.assertIsNot(first.device, second.device)
+        self.assertIsNot(first.context, second.context)
+        self.assertIsNot(first.queue, second.queue)
+        self.assertIsNot(first._execution_lock, second._execution_lock)
 
     def test_opencl_adapter_rejects_invalid_device_id(self):
         patcher, _ = self._install_fake_modules()

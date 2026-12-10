@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import unittest
 
-from music_similarity.analysis_worker import resolve_cpu_worker_count, resolve_gpu_worker_count
+from music_similarity.analysis_worker import (
+    GpuDeviceScheduler,
+    resolve_cpu_worker_count,
+    resolve_gpu_worker_count,
+)
 
 
 class ParallelWorkerResolutionTests(unittest.TestCase):
@@ -58,24 +62,45 @@ class ParallelWorkerResolutionTests(unittest.TestCase):
         )
 
 
-    def test_gpu_pipeline_uses_multiple_file_workers_but_caps_at_four(self):
+    def test_gpu_pipeline_uses_multiple_file_workers_by_default(self):
         self.assertEqual(
             resolve_gpu_worker_count(
                 {"enabled": True, "cpu_workers": "auto", "io_workers": "auto"},
                 4 * 1024 * 1024 * 1024,
                 cpu_count=16,
             ),
-            4,
+            8,
         )
 
     def test_gpu_pipeline_respects_manual_worker_limits(self):
         self.assertEqual(
             resolve_gpu_worker_count(
-                {"enabled": True, "cpu_workers": 8, "io_workers": 2},
+                {"enabled": True, "cpu_workers": 8, "io_workers": 16, "gpu_workers": 12},
                 4 * 1024 * 1024 * 1024,
                 cpu_count=16,
             ),
-            2,
+            12,
+        )
+
+
+    def test_manual_gpu_worker_count_is_not_capped_by_auto_io_limit(self):
+        self.assertEqual(
+            resolve_gpu_worker_count(
+                {"enabled": True, "gpu_workers": 16, "io_workers": "auto"},
+                4 * 1024 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            16,
+        )
+
+    def test_gpu_pipeline_respects_io_limit(self):
+        self.assertEqual(
+            resolve_gpu_worker_count(
+                {"enabled": True, "io_workers": 3, "gpu_workers": 16},
+                4 * 1024 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            3,
         )
 
     def test_gpu_pipeline_respects_ram_budget(self):
@@ -97,6 +122,37 @@ class ParallelWorkerResolutionTests(unittest.TestCase):
             ),
             1,
         )
+
+
+    def test_gpu_device_scheduler_distributes_tasks_across_devices(self):
+        scheduler = GpuDeviceScheduler(["opencl:0:0", "opencl:0:1"])
+        assigned = [scheduler.acquire() for _ in range(4)]
+        self.assertEqual(
+            assigned,
+            ["opencl:0:0", "opencl:0:1", "opencl:0:0", "opencl:0:1"],
+        )
+        self.assertEqual(scheduler.loads, {"opencl:0:0": 2, "opencl:0:1": 2})
+        for device_id in assigned:
+            scheduler.release(device_id)
+        self.assertEqual(scheduler.loads, {"opencl:0:0": 0, "opencl:0:1": 0})
+
+
+    def test_gpu_device_scheduler_weights_workload_by_compute_units(self):
+        scheduler = GpuDeviceScheduler(
+            ["amd-igpu", "rx6600"],
+            weights={"amd-igpu": 1, "rx6600": 14},
+        )
+        assigned = [scheduler.acquire() for _ in range(8)]
+        self.assertEqual(assigned.count("amd-igpu"), 1)
+        self.assertEqual(assigned.count("rx6600"), 7)
+
+    def test_gpu_device_scheduler_reuses_device_that_finishes_earlier(self):
+        scheduler = GpuDeviceScheduler(["gpu-a", "gpu-b"])
+        first = scheduler.acquire()
+        second = scheduler.acquire()
+        self.assertEqual({first, second}, {"gpu-a", "gpu-b"})
+        scheduler.release(first)
+        self.assertEqual(scheduler.acquire(), first)
 
     def test_auto_resolves_to_one_worker_on_single_core_machine(self):
         self.assertEqual(

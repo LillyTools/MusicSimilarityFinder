@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QGroupBox, QLabel, QSpinBox, QTabWidget, QVBoxLayout,
-    QWidget,
+    QFormLayout, QGroupBox, QLabel, QListWidget, QListWidgetItem, QSpinBox,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .i18n import tr
@@ -148,13 +149,22 @@ class SettingsDialog(QDialog):
         io_workers = settings["parallel"]["io_workers"]
         self.io_workers.setValue(0 if io_workers == "auto" else int(io_workers))
         self.io_workers.setToolTip(tr("io_workers_tip", language))
+        self.gpu_workers = QSpinBox()
+        self.gpu_workers.setRange(0, 128)
+        self.gpu_workers.setSpecialValueText(tr("memory_auto", language))
+        gpu_workers = settings["parallel"].get("gpu_workers", "auto")
+        self.gpu_workers.setValue(0 if gpu_workers == "auto" else int(gpu_workers))
+        self.gpu_workers.setToolTip(tr("gpu_workers_tip", language))
         cpu_label = QLabel(tr("cpu_workers", language))
         cpu_label.setToolTip(tr("cpu_workers_tip", language))
         io_label = QLabel(tr("io_workers", language))
         io_label.setToolTip(tr("io_workers_tip", language))
+        gpu_label = QLabel(tr("gpu_workers", language))
+        gpu_label.setToolTip(tr("gpu_workers_tip", language))
         performance_form.addRow(self.parallel_enabled)
         performance_form.addRow(cpu_label, self.cpu_workers)
         performance_form.addRow(io_label, self.io_workers)
+        performance_form.addRow(gpu_label, self.gpu_workers)
         performance_layout.addWidget(performance_group)
 
         memory_group = QGroupBox(tr("memory_group", language))
@@ -199,29 +209,56 @@ class SettingsDialog(QDialog):
         self.compute_mode.setCurrentIndex(max(0, self.compute_mode.findData(current_mode)))
         self.compute_mode.setToolTip(tr("compute_mode_tip", language))
 
-        self.compute_device = QComboBox()
+        self.compute_device = QListWidget()
+        self.compute_device.setMaximumHeight(150)
+        self.compute_device.setToolTip(tr("compute_device_tip", language))
         devices, device_status = list_compute_devices()
+        selected_devices = settings["compute"].get("selected_devices", [])
+        selection_version = int(settings["compute"].get("device_selection_version", 0) or 0)
+        selected_ids = {
+            str(device_id) for device_id in selected_devices
+            if isinstance(device_id, str) and device_id.strip()
+        } if isinstance(selected_devices, list) and selection_version >= 1 else set()
+        available_ids = set()
         for device in devices:
+            device_id = str(device["device"])
+            available_ids.add(device_id)
             memory_gb = device["total_memory"] / (1024 ** 3)
             backend_name = str(device.get("backend_name", "GPU"))
             capability = str(device.get("capability", ""))
             capability_label = f" · {capability}" if capability else ""
+            compute_units = int(device.get("compute_units", 0) or 0)
+            compute_units_label = f" · {compute_units} CU" if compute_units else ""
             label = (
-                f'{backend_name} · {device["device"]} · {device["name"]}'
-                f' · {memory_gb:.1f} GB{capability_label}'
+                f'{backend_name} · {device_id} · {device["name"]}'
+                f' · {memory_gb:.1f} GB{capability_label}{compute_units_label}'
             )
-            self.compute_device.addItem(label, device["device"])
-        selected_devices = settings["compute"].get("selected_devices", [])
-        selected_device = str(selected_devices[0]) if selected_devices else ""
-        if selected_device and self.compute_device.findData(selected_device) < 0:
-            self.compute_device.addItem(
-                tr("compute_device_unavailable", language, device=selected_device),
-                selected_device,
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, device_id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if not selected_ids or device_id in selected_ids
+                else Qt.CheckState.Unchecked
             )
+            self.compute_device.addItem(item)
+
+        missing_ids = selected_ids - available_ids
+        self.available_device_ids = set(available_ids)
+        self.missing_device_ids = set(missing_ids)
+        for device_id in sorted(missing_ids):
+            item = QListWidgetItem(
+                tr("compute_device_unavailable", language, device=device_id)
+            )
+            item.setData(Qt.ItemDataRole.UserRole, device_id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.compute_device.addItem(item)
+
         if self.compute_device.count() == 0:
-            self.compute_device.addItem(tr("compute_no_gpu_devices", language), "")
-        self.compute_device.setCurrentIndex(max(0, self.compute_device.findData(selected_device)))
-        self.compute_device.setToolTip(tr("compute_device_tip", language))
+            item = QListWidgetItem(tr("compute_no_gpu_devices", language))
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.compute_device.addItem(item)
 
         self.allow_cpu_fallback = QCheckBox(tr("compute_cpu_fallback", language))
         self.allow_cpu_fallback.setChecked(bool(settings["compute"].get("allow_cpu_fallback", True)))
@@ -242,9 +279,13 @@ class SettingsDialog(QDialog):
         compute_form.addRow(self.allow_cpu_fallback)
         performance_layout.addWidget(compute_group)
         self.compute_mode.currentIndexChanged.connect(
-            lambda _index: self.compute_device.setEnabled(self.compute_mode.currentData() in ("cuda", "opencl"))
+            lambda _index: self.compute_device.setEnabled(
+                self.compute_mode.currentData() in ("auto", "cuda", "opencl")
+            )
         )
-        self.compute_device.setEnabled(self.compute_mode.currentData() in ("cuda", "opencl"))
+        self.compute_device.setEnabled(
+            self.compute_mode.currentData() in ("auto", "cuda", "opencl")
+        )
         performance_layout.addWidget(compute_status)
 
         performance_note = QLabel(tr("performance_current_status", language))
@@ -257,7 +298,7 @@ class SettingsDialog(QDialog):
             self.language_combo, self.include_subfolders, self.include_symlinks,
             self.recompute_size, self.recompute_mtime, self.use_file_hash,
             self.use_percent, self.max_percent, self.use_seconds, self.max_seconds,
-            self.combine, self.parallel_enabled, self.cpu_workers, self.io_workers,
+            self.combine, self.parallel_enabled, self.cpu_workers, self.io_workers, self.gpu_workers,
             self.memory_mode, self.max_ram, self.block_seconds,
             self.compute_mode, self.compute_device, self.allow_cpu_fallback, self.max_vram,
         ]
@@ -295,12 +336,31 @@ class SettingsDialog(QDialog):
         self.values["parallel"]["io_workers"] = (
             "auto" if self.io_workers.value() == 0 else self.io_workers.value()
         )
+        self.values["parallel"]["gpu_workers"] = (
+            "auto" if self.gpu_workers.value() == 0 else self.gpu_workers.value()
+        )
         self.values["memory"]["mode"] = self.memory_mode.currentData()
         self.values["memory"]["max_ram_mb"] = self.max_ram.value()
         self.values["memory"]["audio_block_seconds"] = self.block_seconds.value()
         self.values["compute"]["mode"] = str(self.compute_mode.currentData())
-        selected_device = str(self.compute_device.currentData() or "")
-        self.values["compute"]["selected_devices"] = [selected_device] if selected_device else []
+        self.values["compute"]["device_selection_version"] = 1
+        checked_device_ids = []
+        all_device_ids = []
+        for index in range(self.compute_device.count()):
+            item = self.compute_device.item(index)
+            device_id = item.data(Qt.ItemDataRole.UserRole)
+            if not device_id:
+                continue
+            all_device_ids.append(str(device_id))
+            if item.checkState() == Qt.CheckState.Checked:
+                checked_device_ids.append(str(device_id))
+        # An empty list means "all currently available devices", so preserve
+        # that behavior when every detected device remains checked.
+        self.values["compute"]["selected_devices"] = (
+            []
+            if set(checked_device_ids) == self.available_device_ids and not self.missing_device_ids
+            else checked_device_ids
+        )
         self.values["compute"]["allow_cpu_fallback"] = self.allow_cpu_fallback.isChecked()
         self.values["compute"]["max_vram_mb"] = self.max_vram.value()
         super().accept()

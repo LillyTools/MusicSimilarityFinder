@@ -8,6 +8,8 @@ import numpy as np
 from music_similarity.audio_fingerprint import (
     FINGERPRINT_VERSION,
     AudioFingerprint,
+    _frame_peaks,
+    _frame_peaks_batch,
     compare_audio_fingerprints,
     extract_audio_fingerprint,
 )
@@ -143,12 +145,50 @@ class AudioFingerprintTests(unittest.TestCase):
         self.assertGreater(backend.calls, 0)
         self.assertGreater(fingerprint.frame_count, 0)
 
+
+    def test_vectorized_peak_selection_matches_single_frame_reference(self):
+        rng = np.random.default_rng(8241)
+        batch = rng.random((48, 2049), dtype=np.float32)
+        for row in range(batch.shape[0]):
+            bins = rng.integers(20, 1800, size=6)
+            batch[row, bins] += rng.uniform(2.0, 5.0, size=bins.size)
+        actual = _frame_peaks_batch(
+            batch,
+            min_bin=7,
+            max_bin=1800,
+            peak_count=5,
+        )
+        for index, row in enumerate(batch):
+            expected = _frame_peaks(
+                row,
+                min_bin=7,
+                max_bin=1800,
+                peak_count=5,
+            )
+            observed = [int(value) for value in actual[index] if value >= 0]
+            self.assertEqual(observed, expected)
+
     def test_landmarks_are_independent_of_decoder_block_boundaries(self):
         samples = _musical_test_signal(seconds=7.0)
         large_blocks = _extract(samples, block_seconds=3.5)
         small_blocks = _extract(samples, block_seconds=0.17)
         np.testing.assert_array_equal(large_blocks.landmarks, small_blocks.landmarks)
         self.assertEqual(large_blocks.frame_count, small_blocks.frame_count)
+
+
+    def test_landmarks_are_independent_of_gpu_fft_batch_size(self):
+        from unittest.mock import patch
+
+        samples = _musical_test_signal(seconds=8.0)
+        with patch("music_similarity.audio_fingerprint._MAX_FFT_BATCH_FRAMES", 32):
+            small_batches = _extract(samples, block_seconds=8.0)
+        with patch("music_similarity.audio_fingerprint._MAX_FFT_BATCH_FRAMES", 512):
+            large_batches = _extract(samples, block_seconds=8.0)
+        np.testing.assert_array_equal(
+            small_batches.landmarks,
+            large_batches.landmarks,
+        )
+        self.assertEqual(small_batches.frame_count, large_batches.frame_count)
 
     def test_landmark_payload_round_trip(self):
         fingerprint = _extract(_musical_test_signal(seconds=4.0))

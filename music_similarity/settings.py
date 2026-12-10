@@ -38,6 +38,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "enabled": True,
         "cpu_workers": "auto",
         "io_workers": "auto",
+        "gpu_workers": "auto",
     },
     "memory": {
         "mode": "auto",
@@ -47,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "compute": {
         "mode": "auto",
         "selected_devices": [],
+        "device_selection_version": 0,
         "allow_cpu_fallback": True,
         "max_vram_mb": 0,
     },
@@ -145,7 +147,7 @@ def load_settings() -> tuple[dict[str, Any], Path]:
 
         if not isinstance(settings["parallel"].get("enabled"), bool):
             settings["parallel"]["enabled"] = DEFAULT_SETTINGS["parallel"]["enabled"]
-        for key in ("cpu_workers", "io_workers"):
+        for key in ("cpu_workers", "io_workers", "gpu_workers"):
             worker_count = settings["parallel"].get(key, "auto")
             if worker_count != "auto":
                 try:
@@ -159,6 +161,13 @@ def load_settings() -> tuple[dict[str, Any], Path]:
             settings["compute"]["mode"] = "auto"
         if not isinstance(settings["compute"].get("selected_devices"), list):
             settings["compute"]["selected_devices"] = []
+        try:
+            settings["compute"]["device_selection_version"] = max(
+                0,
+                int(settings["compute"].get("device_selection_version", 0)),
+            )
+        except (TypeError, ValueError):
+            settings["compute"]["device_selection_version"] = 0
         if not isinstance(settings["compute"].get("allow_cpu_fallback"), bool):
             settings["compute"]["allow_cpu_fallback"] = True
         try:

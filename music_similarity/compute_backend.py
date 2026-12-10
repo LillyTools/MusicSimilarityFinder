@@ -39,6 +39,7 @@ def list_cuda_devices() -> tuple[list[dict[str, Any]], str]:
                 "device": f"cuda:{index}",
                 "name": name,
                 "total_memory": int(getattr(props, "total_memory", 0) or 0),
+                "compute_units": int(getattr(props, "multi_processor_count", 0) or 0),
                 "capability": f"SM {major}.{minor}" if major else runtime_label,
                 "backend": "rocm" if hip_runtime else "cuda",
                 "backend_name": "AMD ROCm" if hip_runtime else "NVIDIA CUDA",
@@ -101,6 +102,7 @@ def list_opencl_devices() -> tuple[list[dict[str, Any]], str]:
                     "name": str(getattr(device, "name", "OpenCL GPU")).strip(),
                     "vendor": vendor,
                     "total_memory": int(getattr(device, "global_mem_size", 0) or 0),
+                    "compute_units": int(getattr(device, "max_compute_units", 0) or 0),
                     "capability": str(getattr(device, "version", "OpenCL")),
                     "driver_version": str(getattr(device, "driver_version", "")),
                     "backend": "opencl",
@@ -137,47 +139,94 @@ def list_compute_devices() -> tuple[list[dict[str, Any]], str]:
     return [], " | ".join((torch_status, opencl_status))
 
 
-def resolve_compute_device(settings: dict[str, Any]) -> str:
-    """Resolve CPU, NVIDIA CUDA, or vendor-neutral OpenCL execution."""
+def resolve_compute_devices(settings: dict[str, Any]) -> list[str]:
+    """Resolve every selected accelerator for this scan, or CPU.
+
+    Auto mode prefers the complete PyTorch CUDA/ROCm device set when present.
+    Otherwise it uses every OpenCL GPU. Explicit selection can narrow either
+    set to one or more device ids.
+    """
     mode = str(settings.get("mode", "auto")).lower()
     if mode == "cpu":
-        return "cpu"
+        return ["cpu"]
     if mode == "manual":
         mode = "cuda"
     if mode not in ("auto", "cuda", "opencl"):
         mode = "auto"
 
     devices, status = list_compute_devices()
+    torch_devices = [
+        item for item in devices if item.get("backend") in ("cuda", "rocm")
+    ]
+    opencl_devices = [
+        item for item in devices if item.get("backend") == "opencl"
+    ]
     if mode == "cuda":
-        candidates = [item for item in devices if item.get("backend") == "cuda"]
+        candidates = torch_devices
     elif mode == "opencl":
-        candidates = [item for item in devices if item.get("backend") == "opencl"]
+        candidates = opencl_devices
     else:
-        candidates = devices
+        # Avoid enumerating the same physical NVIDIA device twice through
+        # CUDA and OpenCL. Use all native PyTorch devices when available;
+        # otherwise use all vendor-neutral OpenCL devices.
+        candidates = torch_devices or opencl_devices
 
-    available = {str(item["device"]) for item in candidates}
     selected = settings.get("selected_devices", [])
-    requested = str(selected[0]) if isinstance(selected, list) and selected else ""
-    if requested in available:
-        return requested
+    requested = [
+        str(value) for value in selected
+        if isinstance(value, str) and value.strip()
+    ] if isinstance(selected, list) else []
+    selection_version = settings.get("device_selection_version", 1)
+    try:
+        selection_version = int(selection_version)
+    except (TypeError, ValueError):
+        selection_version = 0
+
+    # Before the multi-GPU checkbox UI, selected_devices could only contain
+    # one item. Treat that legacy value as an old single-device choice and
+    # default to every usable GPU once; the new UI writes version 1 thereafter.
+    if requested and selection_version >= 1:
+        requested_set = set(requested)
+        # In auto mode an explicit checkbox selection overrides backend
+        # preference, allowing the user to choose OpenCL while CUDA is present.
+        candidate_pool = devices if mode == "auto" else candidates
+        selected_candidates = [
+            item for item in candidate_pool
+            if str(item.get("device", "")) in requested_set
+        ]
+        if selected_candidates:
+            candidates = selected_candidates
+        else:
+            logger.warning(
+                "None of the selected GPU devices is available: %s",
+                ", ".join(requested),
+            )
+
     if candidates:
-        # list_cuda_devices() is first, so a native NVIDIA backend wins when
-        # installed; AMD and other vendors use OpenCL when available.
-        return str(candidates[0]["device"])
+        return [str(item["device"]) for item in candidates]
 
     reason = status
     if requested:
-        reason += f" Requested device {requested!r} is not available."
-    backend_name = "NVIDIA CUDA" if mode == "cuda" else "OpenCL" if mode == "opencl" else "GPU"
+        reason += f" Requested devices {requested!r} are not available."
+    backend_name = (
+        "NVIDIA CUDA" if mode == "cuda"
+        else "OpenCL" if mode == "opencl"
+        else "GPU"
+    )
     if bool(settings.get("allow_cpu_fallback", True)):
         logger.warning("%s was requested but unavailable; using CPU: %s", backend_name, reason)
-        return "cpu"
+        return ["cpu"]
     raise RuntimeError(
         f"{backend_name} was requested, but no compatible GPU is available. "
         + reason
         + " Install install_gpu.bat for NVIDIA CUDA or install_opencl.bat for "
         "vendor-neutral AMD/NVIDIA OpenCL support, or enable CPU fallback in Settings."
     )
+
+
+def resolve_compute_device(settings: dict[str, Any]) -> str:
+    """Backward-compatible single-device resolver; new scans use all resolved devices."""
+    return resolve_compute_devices(settings)[0]
 
 
 class CudaFftBackend:
@@ -221,6 +270,7 @@ class CudaFftBackend:
             except Exception:
                 pass
             self.device_name = str(props.name)
+            self.compute_units = int(getattr(props, "multi_processor_count", 0) or 0)
         except Exception as exc:
             raise ComputeBackendError(
                 f"Could not initialize GPU {self.device}: {exc}"
@@ -276,6 +326,7 @@ class OpenClFftBackend:
             self.context = cl.Context(devices=[self.device])
             self.queue = cl.CommandQueue(self.context)
             self.device_name = str(self.device.name)
+            self.compute_units = int(getattr(self.device, "max_compute_units", 0) or 0)
             self.max_memory_mb = max(0, int(max_memory_mb))
             total_memory = int(getattr(self.device, "global_mem_size", 0) or 0)
             if self.max_memory_mb and total_memory and self.max_memory_mb * 1024 * 1024 > total_memory:

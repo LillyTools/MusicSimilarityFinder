@@ -26,7 +26,7 @@ from .compute_backend import (
     CudaFftBackend,
     OpenClFftBackend,
     ComputeBackendError,
-    resolve_compute_device,
+    resolve_compute_devices,
 )
 from .memory_budget import MemoryBudget
 from .review_export import export_reviewed_comparisons
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 _DECODE_QUEUE_BLOCKS = 2
 _AUTO_CPU_WORKER_LIMIT = 8
-_AUTO_GPU_FILE_WORKER_LIMIT = 4
+_AUTO_GPU_FILE_WORKER_LIMIT = 8
 _MIN_RAM_PER_WORKER_BYTES = 256 * 1024 * 1024
 _PROCESS_CANCEL_EVENT = None
 _COMPARISON_STORE: AudioIndexStore | None = None
@@ -96,18 +96,92 @@ def resolve_gpu_worker_count(
     *,
     cpu_count: int | None = None,
 ) -> int:
-    """Resolve bounded per-file concurrency for a single shared GPU backend.
+    """Resolve user-configurable GPU file concurrency under I/O and RAM limits."""
+    if not bool(parallel_settings.get("enabled", True)):
+        return 1
+    available = max(1, int(cpu_count or _available_cpu_count()))
 
-    GPU mode uses threads rather than spawned processes so all files share one
-    accelerator context/queue. Existing CPU/I/O limits and the RAM budget still
-    apply, with a conservative four-file ceiling for overlapping decode/CPU work.
-    """
-    base_count = resolve_cpu_worker_count(
-        parallel_settings,
-        memory_budget_bytes,
-        cpu_count=cpu_count,
+    def requested_count(value: Any, automatic: int) -> int:
+        if value == "auto" or value is None:
+            return automatic
+        try:
+            return max(1, min(128, int(value)))
+        except (TypeError, ValueError):
+            return automatic
+
+    gpu_requested = requested_count(
+        parallel_settings.get("gpu_workers", "auto"),
+        min(available, _AUTO_GPU_FILE_WORKER_LIMIT),
     )
-    return max(1, min(base_count, _AUTO_GPU_FILE_WORKER_LIMIT))
+    io_setting = parallel_settings.get("io_workers", "auto")
+    if io_setting == "auto" or io_setting is None:
+        # The automatic I/O limit should not silently cap a manually raised
+        # GPU worker setting; explicit I/O values remain hard upper bounds.
+        io_requested = max(
+            gpu_requested,
+            min(available, _AUTO_CPU_WORKER_LIMIT),
+        )
+    else:
+        io_requested = requested_count(
+            io_setting,
+            min(available, _AUTO_CPU_WORKER_LIMIT),
+        )
+    ram_limit = max(1, int(memory_budget_bytes) // _MIN_RAM_PER_WORKER_BYTES)
+    return max(1, min(available, gpu_requested, io_requested, ram_limit))
+
+
+class GpuDeviceScheduler:
+    """Balance outstanding files in proportion to each GPU's compute-unit count."""
+
+    def __init__(
+        self,
+        device_ids: list[str],
+        weights: dict[str, int] | None = None,
+    ) -> None:
+        self.device_ids = [str(device_id) for device_id in device_ids]
+        if not self.device_ids:
+            raise ValueError("At least one GPU device is required")
+        supplied_weights = weights or {}
+        self._weights = {
+            device_id: max(1, int(supplied_weights.get(device_id, 1) or 1))
+            for device_id in self.device_ids
+        }
+        self._loads = {device_id: 0 for device_id in self.device_ids}
+        self._cursor = 0
+
+    @property
+    def loads(self) -> dict[str, int]:
+        return dict(self._loads)
+
+    def acquire(self) -> str:
+        normalized = {
+            device_id: self._loads[device_id] / self._weights[device_id]
+            for device_id in self.device_ids
+        }
+        minimum = min(normalized.values())
+        candidates = [
+            device_id for device_id in self.device_ids
+            if abs(normalized[device_id] - minimum) < 1e-12
+        ]
+        # On a clean slate, start with the strongest device. Devices with
+        # equal weights rotate so neither one is starved.
+        strongest_weight = max(self._weights[device_id] for device_id in candidates)
+        preferred = [
+            device_id for device_id in candidates
+            if self._weights[device_id] == strongest_weight
+        ]
+        device_id = preferred[self._cursor % len(preferred)]
+        self._cursor = (self._cursor + 1) % max(1, len(self.device_ids))
+        self._loads[device_id] += 1
+        return device_id
+
+    def release(self, device_id: str) -> None:
+        key = str(device_id)
+        if key not in self._loads:
+            raise KeyError(f"Unknown GPU device: {key}")
+        if self._loads[key] <= 0:
+            raise RuntimeError(f"GPU device load underflow: {key}")
+        self._loads[key] -= 1
 
 
 def _initialize_fingerprint_process(cancel_event) -> None:
@@ -507,69 +581,98 @@ class FingerprintComparisonWorker(QThread):
             budget = MemoryBudget.from_settings(self.memory_settings)
             block_seconds = float(self.memory_settings.get("audio_block_seconds", 10.0))
             failed_files: dict[int, str] = {}
-            compute_device = resolve_compute_device(self.compute_settings)
+            selected_compute_devices = resolve_compute_devices(self.compute_settings)
             gpu_memory_mb = int(self.compute_settings.get("max_vram_mb", 0) or 0)
             allow_cpu_fallback = bool(self.compute_settings.get("allow_cpu_fallback", True))
-            shared_fft_backend = None
-            if compute_device != "cpu" and files:
-                try:
-                    if str(compute_device).startswith("cuda:"):
-                        shared_fft_backend = CudaFftBackend(
-                            compute_device,
-                            max_memory_mb=gpu_memory_mb,
+            gpu_backends: dict[str, Any] = {}
+            if selected_compute_devices != ["cpu"] and files:
+                backend_errors: list[str] = []
+                for device_id in selected_compute_devices:
+                    try:
+                        if str(device_id).startswith("cuda:"):
+                            backend = CudaFftBackend(
+                                device_id,
+                                max_memory_mb=gpu_memory_mb,
+                            )
+                        elif str(device_id).startswith("opencl:"):
+                            backend = OpenClFftBackend(
+                                device_id,
+                                max_memory_mb=gpu_memory_mb,
+                            )
+                        else:
+                            raise ComputeBackendError(
+                                f"Unsupported GPU device identifier: {device_id}"
+                            )
+                        gpu_backends[str(device_id)] = backend
+                    except ComputeBackendError as exc:
+                        backend_errors.append(f"{device_id}: {exc}")
+                        logger.exception(
+                            "Could not initialize selected GPU %s",
+                            device_id,
                         )
-                    elif str(compute_device).startswith("opencl:"):
-                        shared_fft_backend = OpenClFftBackend(
-                            compute_device,
-                            max_memory_mb=gpu_memory_mb,
-                        )
-                    else:
-                        raise ComputeBackendError(
-                            f"Unsupported GPU device identifier: {compute_device}"
-                        )
-                except ComputeBackendError as exc:
-                    if not allow_cpu_fallback:
-                        raise
-                    logger.warning(
-                        "GPU backend initialization failed; using CPU for this scan: %s",
-                        exc,
-                    )
-                    compute_device = "cpu"
 
-            if compute_device == "cpu":
-                worker_count = resolve_cpu_worker_count(
+                if backend_errors:
+                    logger.warning(
+                        "Some selected GPU devices could not be initialized: %s",
+                        "; ".join(backend_errors),
+                    )
+                if not gpu_backends:
+                    if not allow_cpu_fallback:
+                        raise ComputeBackendError(
+                            "No selected GPU could be initialized: "
+                            + "; ".join(backend_errors)
+                        )
+                    logger.warning(
+                        "No selected GPU could be initialized; using CPU: %s",
+                        "; ".join(backend_errors) or "no usable GPU selected",
+                    )
+
+            using_gpu = bool(gpu_backends)
+            active_gpu_devices = list(gpu_backends)
+            compute_device = ",".join(active_gpu_devices) if using_gpu else "cpu"
+
+            if using_gpu:
+                worker_count = resolve_gpu_worker_count(
                     self.parallel_settings,
                     budget.limit_bytes,
                 )
             else:
-                worker_count = resolve_gpu_worker_count(
+                worker_count = resolve_cpu_worker_count(
                     self.parallel_settings,
                     budget.limit_bytes,
                 )
             worker_count = min(worker_count, max(1, len(files)))
             summary["compute_device"] = compute_device
+            summary["compute_devices"] = active_gpu_devices
             summary["fingerprint_workers"] = worker_count
-            summary["gpu_workers"] = worker_count if compute_device != "cpu" else 0
+            summary["gpu_workers"] = worker_count if using_gpu else 0
             per_worker_budget = max(1, budget.limit_bytes // worker_count)
-            summary["cpu_workers"] = worker_count if compute_device == "cpu" else 0
-            logger.info("Fingerprint compute device: %s", compute_device)
+            summary["cpu_workers"] = worker_count if not using_gpu else 0
+            logger.info("Fingerprint compute devices: %s", compute_device)
             logger.info(
                 "Fingerprint extraction workers: %d worker(s), %.1f MiB RAM budget per worker",
                 worker_count,
                 per_worker_budget / (1024 * 1024),
             )
-            if shared_fft_backend is not None:
+            for device_id, backend in gpu_backends.items():
                 logger.info(
-                    "GPU backend initialized once and shared by %d file worker(s); "
-                    "FFT submissions are serialized while decoding and CPU landmark work overlap",
-                    worker_count,
+                    "GPU worker target: %s (%s)",
+                    device_id,
+                    f"{getattr(backend, 'device_name', 'GPU')} · "
+                    f"{int(getattr(backend, 'compute_units', 0) or 0)} CU",
+                )
+            if using_gpu:
+                logger.info(
+                    "Using %d independent GPU context/queue(s); file tasks are distributed "
+                    "across devices, with each device's FFT operations serialized independently",
+                    len(gpu_backends),
                 )
             self.progress.emit("workers", worker_count, worker_count)
 
             if files:
-                # CPU-bound Python landmark work uses spawned processes. GPU
-                # tasks use threads and a single shared backend/context/queue.
-                use_process_pool = compute_device == "cpu" and worker_count > 1
+                # CPU-bound Python landmark work uses spawned processes.
+                # GPU files use threads and one independent shared backend per device.
+                use_process_pool = not using_gpu and worker_count > 1
                 if use_process_pool:
                     process_context = mp.get_context("spawn")
                     process_cancel_event = process_context.Event()
@@ -588,6 +691,16 @@ class FingerprintComparisonWorker(QThread):
                 task_cancel_event = None if use_process_pool else self._cancelled
 
                 pending = {}
+                gpu_scheduler = (
+                    GpuDeviceScheduler(
+                        active_gpu_devices,
+                        weights={
+                            device_id: int(getattr(backend, "compute_units", 0) or 1)
+                            for device_id, backend in gpu_backends.items()
+                        },
+                    )
+                    if using_gpu else None
+                )
                 next_file_index = 0
                 completed_files = 0
                 try:
@@ -600,18 +713,23 @@ class FingerprintComparisonWorker(QThread):
                             if not self._checkpoint():
                                 break
                             record = dict(files[next_file_index])
+                            task_device = "cpu"
+                            task_backend = None
+                            if using_gpu:
+                                task_device = gpu_scheduler.acquire()
+                                task_backend = gpu_backends[task_device]
                             future = executor.submit(
                                 _fingerprint_file_task,
                                 record,
                                 block_seconds,
                                 per_worker_budget,
                                 task_cancel_event,
-                                compute_device,
+                                task_device,
                                 gpu_memory_mb,
                                 allow_cpu_fallback,
-                                None if use_process_pool else shared_fft_backend,
+                                task_backend,
                             )
-                            pending[future] = record
+                            pending[future] = (record, task_device)
                             next_file_index += 1
 
                         if not pending:
@@ -628,7 +746,9 @@ class FingerprintComparisonWorker(QThread):
                             return_when=FIRST_COMPLETED,
                         )
                         for future in done:
-                            record = pending.pop(future)
+                            record, task_device = pending.pop(future)
+                            if using_gpu:
+                                gpu_scheduler.release(task_device)
                             completed_files += 1
                             try:
                                 outcome = future.result()
@@ -654,7 +774,7 @@ class FingerprintComparisonWorker(QThread):
                             else:
                                 fingerprint = outcome["fingerprint"]
                                 actual_device = str(outcome.get("compute_device", compute_device))
-                                if actual_device != compute_device:
+                                if actual_device != task_device:
                                     logger.warning("File %s used CPU fallback after GPU failure", record["path"])
                                 store.save_fingerprint(
                                     file_id=int(record["file_id"]),
@@ -685,7 +805,7 @@ class FingerprintComparisonWorker(QThread):
                     )
                     self._process_cancel_event = None
                     # Release the selected GPU context before CPU pair comparison.
-                    shared_fft_backend = None
+                    gpu_backends.clear()
 
                 if self._cancelled.is_set():
                     summary["cancelled"] = True
