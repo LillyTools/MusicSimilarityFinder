@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
     QStatusBar, QTabWidget, QTableView, QTreeView, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit, QToolBar, QMenu, QToolButton,
-    QGroupBox, QSlider,
+    QGroupBox, QSlider, QDialog, QDialogButtonBox, QTextBrowser,
 )
 
 from .i18n import resolve_language, tr
@@ -211,12 +211,13 @@ class MainWindow(QMainWindow):
         self.main_toolbar.addSeparator()
 
         self.other_menu = QMenu(self)
-        self.other_menu.addAction(self.action_exit)
         self.other_button = QToolButton(self)
         self.other_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.other_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.other_button.setMenu(self.other_menu)
         self.main_toolbar.addWidget(self.other_button)
+        # Exit is a primary toolbar action, immediately to the right of Other.
+        self.main_toolbar.addAction(self.action_exit)
 
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.main_toolbar)
 
@@ -1523,7 +1524,27 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(tr("settings_saved", self.language), 4000)
 
     def show_about(self) -> None:
-        QMessageBox.about(self, tr("about", self.language), tr("about_message", self.language))
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("about", self.language))
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+
+        content = QTextBrowser(dialog)
+        content.setObjectName("aboutContent")
+        content.setOpenExternalLinks(True)
+        content.setHtml(tr("about_message", self.language))
+        content.setMinimumHeight(120)
+        content.setMaximumHeight(160)
+        layout.addWidget(content)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok, parent=dialog)
+        buttons.setObjectName("aboutButtons")
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_button is not None:
+            ok_button.setText(tr("ok", self.language))
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def _save_settings(self) -> None:
         try:

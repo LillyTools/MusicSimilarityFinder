@@ -14,7 +14,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QToolBar
+from PySide6.QtWidgets import (
+    QApplication, QMessageBox, QToolBar, QDialog, QDialogButtonBox, QTextBrowser,
+)
 
 from music_similarity.i18n import resolve_language, tr
 from music_similarity.main_window import MainWindow
@@ -69,14 +71,46 @@ class UiSmokeTests(unittest.TestCase):
             ]
             self.assertEqual(
                 toolbar_texts,
-                ["Add Folder", "Start Scan", "Pause", "Stop", "Settings", "About"],
+                ["Add Folder", "Start Scan", "Pause", "Stop", "Settings", "About", "Exit"],
             )
+            actions = window.main_toolbar.actions()
+            other_widget_action = next(
+                action for action in actions
+                if window.main_toolbar.widgetForAction(action) is window.other_button
+            )
+            self.assertLess(actions.index(other_widget_action), actions.index(window.action_exit))
+            self.assertEqual(window.other_menu.actions(), [])
             self.assertNotIn(window.action_add_folder, window.other_menu.actions())
             self.assertEqual(window.review_export_button.text(), "Export Reviewed CSV")
             self.assertEqual(window.other_button.text(), "More")
             self.assertFalse(window.menuBar().isVisible())
             window.close()
             self.app.processEvents()
+
+    def test_about_dialog_contains_clickable_github_link(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "ko"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window = MainWindow(settings, Path(temp_dir) / "settings.json")
+            captured_dialogs = []
+
+            def capture_dialog(dialog):
+                captured_dialogs.append(dialog)
+                return QDialog.DialogCode.Accepted
+
+            with patch.object(QDialog, "exec", autospec=True, side_effect=capture_dialog):
+                window.show_about()
+
+            self.assertEqual(len(captured_dialogs), 1)
+            dialog = captured_dialogs[0]
+            browser = dialog.findChild(QTextBrowser, "aboutContent")
+            self.assertIsNotNone(browser)
+            self.assertTrue(browser.openExternalLinks())
+            self.assertIn("https://github.com/LillyTools/MusicSimilarityFinder", browser.toHtml())
+            buttons = dialog.findChild(QDialogButtonBox, "aboutButtons")
+            self.assertIsNotNone(buttons)
+            self.assertEqual(buttons.button(QDialogButtonBox.StandardButton.Ok).text(), "확인")
+            window.close()
 
     def test_result_selection_updates_a_b_playback_labels(self):
         settings = copy.deepcopy(DEFAULT_SETTINGS)
