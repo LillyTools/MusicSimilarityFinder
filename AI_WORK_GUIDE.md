@@ -982,7 +982,7 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 2. 동일 녹음의 MP3/FLAC/AAC 재인코딩, 샘플레이트/비트레이트 변경, gain, 앞뒤 silence 양성 사례와 다른 녹음/커버/리믹스 음성 사례로 labelled corpus를 만든다.
 3. 랜드마크 알고리즘의 false positive/negative, precision/recall, 처리 시간, 지문 크기를 측정하고 full-recording coverage 기준을 보수적으로 정한다. 검증 전 자동 그룹화를 금지한다.
 4. BoundedTaskQueue를 decode/fingerprint/compare 단계 사이에 연결하고 producer-consumer back-pressure, 취소, 오류 복구를 통합한다.
-5. 검증된 기준에 따른 그룹/검토 UI, 파형/스펙트로그램/랜드마크 시각화를 구현한다. A/B 순차 재생은 Results 테이블에 연결되어 있다.
+5. 검증된 기준에 따른 그룹/검토 UI, waveform/spectrogram 시각화를 구현한다. A/B 순차 재생과 A/B landmark scatter plot은 Results 테이블에 연결되어 있다.
 6. CPU/I/O worker 수 제어와 CPU 병렬화를 측정한 뒤 GPU/멀티 GPU를 연결한다.
 
 ## 22. Experimental spectral-landmark fingerprint pipeline
@@ -1003,3 +1003,11 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Pause/Resume, Stop, millisecond position seeking, current/duration display, and playback errors are connected to the UI.
 - The player is imported and created only after a user requests playback, so scanning and fingerprint analysis do not initialize an output backend unnecessarily.
 - CI checks result selection and playback controls without requiring audio output. Real device playback and codec coverage still require Windows/manual verification; report backend errors rather than claiming universal format support.
+
+
+## 24. Landmark fingerprint visualization
+
+- The Audio Results tab contains a two-lane custom QPainter widget. The upper lane shows A; the lower lane shows B.
+- X coordinates are time in seconds. B timestamps are shifted by the measured comparison alignment offset so both recordings share A's timeline. Y coordinates are the anchor frequency-group bits encoded in each spectral landmark hash, not calibrated Hz values.
+- A selected result loads the two cached fingerprints through FingerprintPreviewWorker (QThread). Only one preview is active; a newer selection cancels the previous load and becomes the pending preview. UI updates are accepted only when the result ID still matches the current selection.
+- This chart visualizes numerical audio landmarks; it is not waveform/spectrogram output and never compares image pixels. CI tests widget painting and cached preview loading without requiring an audio device.

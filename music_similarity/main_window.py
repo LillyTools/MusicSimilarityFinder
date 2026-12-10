@@ -483,6 +483,7 @@ class MainWindow(QMainWindow):
         self.results_title.setText(tr("results_title", language))
         self.playback_group.setTitle(tr("playback_group", language))
         self.fingerprint_plot_title.setText(tr("fingerprint_plot_title", language))
+        self.fingerprint_plot.set_language(language)
         if self._selected_comparison_id is None:
             self.fingerprint_plot.set_message(tr("fingerprint_plot_select_hint", language))
         self.play_a_button.setText(tr("play_a", language))

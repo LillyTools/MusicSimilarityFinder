@@ -157,6 +157,14 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(window.index_store.count_comparison_jobs("completed"), 1)
             self.assertEqual(window.index_store.count_comparison_results(), 1)
             self.assertEqual(window.results_model.rowCount(), 1)
+            window.results_view.setCurrentIndex(window.results_model.index(0, 0))
+            preview_deadline = __import__("time").monotonic() + 5
+            while window.fingerprint_preview_worker is not None and __import__("time").monotonic() < preview_deadline:
+                self.app.processEvents()
+                __import__("time").sleep(0.01)
+            self.app.processEvents()
+            self.assertTrue(window.fingerprint_plot.has_data)
+            self.assertEqual(window.fingerprint_plot.landmark_counts, (0, 0))
             window.close()
             self.app.processEvents()
 

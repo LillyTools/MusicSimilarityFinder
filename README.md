@@ -670,7 +670,7 @@ py -3.12 -m venv .venv
 - 동일 녹음의 재인코딩, 샘플레이트 변환, 음량 차이, 무음 추가/삭제를 포함한 양성 데이터셋과 다른 녹음/커버/리믹스 음성 데이터셋을 통한 정확도 검증
 - 부분 구간만 일치하는 다른 녹음을 배제하기 위한 보수적인 전체 녹음 coverage 규칙 및 threshold 보정
 - 검증된 기준에 따른 자동 그룹 생성, 그룹별 검토/확인/보류 상태
-- 파형/스펙트로그램/랜드마크 시각화
+- 파형/스펙트로그램 시각화
 - 분석 worker의 CPU 멀티스레드/멀티프로세스 및 GPU/멀티 GPU
 - BoundedTaskQueue를 실제 디코드/지문/비교 단계 사이에 연결하는 producer-consumer 파이프라인
 
@@ -782,3 +782,11 @@ MusicSimilarityFinder/
 ### A/B 재생 테스트 범위
 
 CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨트롤 레이아웃을 확인한다. CI 러너는 실제 오디오 장치 출력을 검증하지 않으며, 파일 누락 시 Qt Multimedia backend를 불필요하게 초기화하지 않는 동작을 테스트한다.
+
+
+## 24. 랜드마크 지문 시각화
+
+- 결과 표에서 비교 쌍을 선택하면 SQLite에 캐시된 A/B 지문을 별도 QThread에서 불러온다. 이전 선택을 불러오는 중 새 행을 선택하면 이전 요청을 취소하고 마지막 선택에 대한 미리보기를 처리한다.
+- 두 지문을 각각 A/B pane에 그리고, 시간축은 비교 결과의 alignment offset을 사용해 B를 A 기준으로 보정한다. Y축은 landmark hash의 anchor frequency group이며, 점은 시간 프레임과 anchor group을 나타낸다.
+- 그래프는 실제 waveform이나 spectrogram이 아니다. 수치 지문에 포함된 spectral landmark의 시간/주파수 분포를 보여주는 시각화다. 실제 음향 스펙트럼 이미지 비교 기능은 만들지 않는다.
+- CI는 synthetic landmark 배열을 렌더링하고 결과 선택 시 캐시 지문이 plot에 로드되는지 확인한다. 실사용 녹음의 가독성/해석성은 Windows UI에서 검토해야 한다.

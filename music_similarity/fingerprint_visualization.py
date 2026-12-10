@@ -7,6 +7,8 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QPainter, QPen, QPalette
 from PySide6.QtWidgets import QWidget
 
+from .i18n import tr
+
 
 class FingerprintPlotWidget(QWidget):
     """Two aligned landmark plots, one per recording."""
@@ -22,7 +24,8 @@ class FingerprintPlotWidget(QWidget):
         self._offset_seconds = 0.0
         self._label_a = "A"
         self._label_b = "B"
-        self._message = "Select a result to inspect its fingerprints."
+        self.language = "en"
+        self._message = tr("fingerprint_plot_select_hint", self.language)
         self.setMinimumHeight(220)
 
     @property
@@ -35,6 +38,10 @@ class FingerprintPlotWidget(QWidget):
             0 if self._landmarks_a is None else len(self._landmarks_a),
             0 if self._landmarks_b is None else len(self._landmarks_b),
         )
+
+    def set_language(self, language: str) -> None:
+        self.language = language
+        self.update()
 
     def set_message(self, message: str) -> None:
         self._landmarks_a = None
@@ -90,7 +97,11 @@ class FingerprintPlotWidget(QWidget):
         count = len(landmarks)
         if count == 0 or frame_count <= 0:
             painter.setPen(self.palette().color(QPalette.ColorRole.Mid))
-            painter.drawText(plot_rect, Qt.AlignmentFlag.AlignCenter, "No landmarks")
+            painter.drawText(
+                plot_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                tr("fingerprint_plot_no_landmarks", self.language),
+            )
             return
 
         painter.setPen(QPen(color, 2))
@@ -206,6 +217,10 @@ class FingerprintPlotWidget(QWidget):
         painter.drawText(
             label_rect,
             Qt.AlignmentFlag.AlignCenter,
-            f"Time (seconds)  |  B alignment offset: {self._offset_seconds:+.3f} s",
+            tr(
+                "fingerprint_plot_time_axis",
+                self.language,
+                offset=self._offset_seconds,
+            ),
         )
         painter.end()
