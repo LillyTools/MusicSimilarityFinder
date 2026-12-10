@@ -35,6 +35,16 @@ from .review_export import export_reviewed_comparisons
 logger = logging.getLogger(__name__)
 
 
+def _merge_metrics(
+    totals: dict[str, float | int],
+    values: dict[str, float | int] | None,
+) -> None:
+    if not values:
+        return
+    for key, value in values.items():
+        totals[key] = totals.get(key, 0) + value
+
+
 _DECODE_QUEUE_BLOCKS = 2
 _AUTO_CPU_WORKER_LIMIT = 8
 _AUTO_GPU_FILE_WORKER_LIMIT = 8
@@ -324,7 +334,7 @@ def _fingerprint_file_task(
     allow_cpu_fallback: bool = True,
     fft_backend_instance: Any | None = None,
 ) -> dict[str, Any]:
-    """Decode and fingerprint one file in an isolated worker process/thread."""
+    """Decode and fingerprint one file, returning detailed stage metrics."""
     event = cancel_event if cancel_event is not None else _PROCESS_CANCEL_EVENT
     if event is None:
         event = Event()
@@ -332,7 +342,17 @@ def _fingerprint_file_task(
     file_revision = int(record["file_revision"])
     if event.is_set():
         return {"file_id": file_id, "file_revision": file_revision, "cancelled": True}
+
+    decoder_metrics: dict[str, float | int] = {}
+    fingerprint_metrics: dict[str, float | int] = {}
+    task_started = perf_counter()
+
     def extract_for_device(device: str) -> AudioFingerprint:
+        nonlocal decoder_metrics, fingerprint_metrics
+        # A CPU retry starts a fresh measurement so failed GPU work is not
+        # mixed into the metrics for the successful extraction.
+        decoder_metrics = {}
+        fingerprint_metrics = {}
         budget = MemoryBudget(max(1, int(memory_budget_bytes)))
         blocks = _iter_bounded_audio_blocks(
             record["path"],
@@ -340,6 +360,7 @@ def _fingerprint_file_task(
             block_seconds=float(block_seconds),
             memory_budget=budget,
             cancel_event=event,
+            metrics=decoder_metrics,
         )
         return extract_audio_fingerprint(
             blocks,
@@ -351,6 +372,7 @@ def _fingerprint_file_task(
             fft_backend_instance=(
                 fft_backend_instance if str(device) == str(compute_device) else None
             ),
+            metrics=fingerprint_metrics,
         )
 
     try:
@@ -374,16 +396,21 @@ def _fingerprint_file_task(
             "file_revision": file_revision,
             "fingerprint": fingerprint,
             "compute_device": actual_device,
+            "decoder_metrics": decoder_metrics,
+            "fingerprint_metrics": fingerprint_metrics,
+            "task_wall_seconds": perf_counter() - task_started,
             "cancelled": False,
         }
     except Exception as exc:
         return {
             "file_id": file_id,
             "file_revision": file_revision,
+            "decoder_metrics": decoder_metrics,
+            "fingerprint_metrics": fingerprint_metrics,
+            "task_wall_seconds": perf_counter() - task_started,
             "error": f"{type(exc).__name__}: {exc}",
             "cancelled": False,
         }
-
 
 def _initialize_comparison_process(
     database_path: str,
@@ -482,6 +509,7 @@ def _iter_bounded_audio_blocks(
     memory_budget: MemoryBudget,
     cancel_event: Event,
     queue_size: int = _DECODE_QUEUE_BLOCKS,
+    metrics: dict[str, float | int] | None = None,
 ) -> Iterator[AudioBlock]:
     """Overlap decoding and fingerprint extraction with bounded back-pressure."""
     queue: BoundedTaskQueue[AudioBlock] = BoundedTaskQueue(queue_size)
@@ -495,6 +523,7 @@ def _iter_bounded_audio_blocks(
                 block_seconds=block_seconds,
                 memory_budget=memory_budget,
                 cancel_event=cancel_event,
+                metrics=metrics,
             ):
                 if not queue.put(block, cancel_event=cancel_event):
                     block.release()
@@ -815,6 +844,11 @@ class FingerprintComparisonWorker(QThread):
 
             if files:
                 gpu_stage_started = perf_counter()
+                decoder_metrics_total: dict[str, float | int] = {}
+                fingerprint_metrics_total: dict[str, float | int] = {}
+                fingerprint_profile_files = 0
+                fingerprint_task_wall_seconds = 0.0
+                database_write_seconds = 0.0
                 # CPU-bound Python landmark work uses spawned processes.
                 # GPU files use threads and one independent shared backend per device.
                 use_process_pool = not using_gpu and worker_count > 1
@@ -922,6 +956,21 @@ class FingerprintComparisonWorker(QThread):
                             if outcome.get("cancelled") or self._cancelled.is_set():
                                 summary["cancelled"] = True
                                 continue
+
+                            _merge_metrics(
+                                decoder_metrics_total,
+                                outcome.get("decoder_metrics"),
+                            )
+                            _merge_metrics(
+                                fingerprint_metrics_total,
+                                outcome.get("fingerprint_metrics"),
+                            )
+                            fingerprint_task_wall_seconds += float(
+                                outcome.get("task_wall_seconds", 0.0) or 0.0
+                            )
+                            if outcome.get("decoder_metrics") or outcome.get("fingerprint_metrics"):
+                                fingerprint_profile_files += 1
+
                             if outcome.get("error"):
                                 file_id = int(record["file_id"])
                                 failed_files[file_id] = str(outcome["error"])
@@ -963,6 +1012,7 @@ class FingerprintComparisonWorker(QThread):
                                             adjusted_target,
                                             worker_limit,
                                         )
+                                database_write_started = perf_counter()
                                 store.save_fingerprint(
                                     file_id=int(record["file_id"]),
                                     file_revision=int(record["file_revision"]),
@@ -973,6 +1023,7 @@ class FingerprintComparisonWorker(QThread):
                                     landmark_count=fingerprint.landmark_count,
                                     payload=fingerprint.to_bytes(),
                                 )
+                                database_write_seconds += perf_counter() - database_write_started
                                 summary["files_fingerprinted"] += 1
 
                             self.progress.emit(
@@ -1035,6 +1086,57 @@ class FingerprintComparisonWorker(QThread):
                             gpu_stage_seconds,
                             aggregate_activity,
                         )
+                    decode_packet = float(decoder_metrics_total.get("decoder_packet_decode_seconds", 0.0))
+                    decode_resample = float(decoder_metrics_total.get("decoder_resample_seconds", 0.0))
+                    decode_buffer = float(decoder_metrics_total.get("decoder_buffer_seconds", 0.0))
+                    decode_active = decode_packet + decode_resample + decode_buffer
+                    input_samples = int(decoder_metrics_total.get("decoder_samples", 0))
+                    fft_calls = int(fingerprint_metrics_total.get("fft_calls", 0))
+                    fft_frames = int(fingerprint_metrics_total.get("fft_frames", 0))
+                    fft_seconds = float(fingerprint_metrics_total.get("fft_seconds", 0.0))
+                    peak_frames = int(fingerprint_metrics_total.get("peak_frames", 0))
+                    peak_seconds = float(fingerprint_metrics_total.get("peak_extraction_seconds", 0.0))
+                    landmark_candidates = int(fingerprint_metrics_total.get("landmark_candidates", 0))
+                    landmark_seconds = float(fingerprint_metrics_total.get("landmark_build_seconds", 0.0))
+                    final_landmarks = int(fingerprint_metrics_total.get("final_landmarks", 0))
+                    stage_wall_seconds = max(1e-9, perf_counter() - gpu_stage_started)
+                    logger.info(
+                        "Fingerprint stage counts: profiled_files=%d | decoded_samples=%d | decoded_blocks=%d | fft_calls=%d | fft_frames=%d | avg_batch=%.1f | peak_frames=%d | landmark_candidates=%d | final_landmarks=%d",
+                        fingerprint_profile_files,
+                        input_samples,
+                        int(decoder_metrics_total.get("decoder_blocks", 0)),
+                        fft_calls,
+                        fft_frames,
+                        fft_frames / fft_calls if fft_calls else 0.0,
+                        peak_frames,
+                        landmark_candidates,
+                        final_landmarks,
+                    )
+                    logger.info(
+                        "Fingerprint stage time (summed per-file worker time): packet_decode=%.2fs | resample=%.2fs | decoder_buffer=%.2fs | input_wait=%.2fs | frame_prepare=%.2fs | batch_prepare=%.2fs | FFT_call=%.2fs | peak_extract=%.2fs | landmark_build=%.2fs | finalize=%.2fs | DB_write=%.2fs | per_file_wall_sum=%.2fs",
+                        decode_packet,
+                        decode_resample,
+                        decode_buffer,
+                        float(fingerprint_metrics_total.get("input_wait_seconds", 0.0)),
+                        float(fingerprint_metrics_total.get("buffer_prepare_seconds", 0.0)),
+                        float(fingerprint_metrics_total.get("batch_prepare_seconds", 0.0)),
+                        fft_seconds,
+                        peak_seconds,
+                        landmark_seconds,
+                        float(fingerprint_metrics_total.get("finalize_seconds", 0.0)),
+                        database_write_seconds,
+                        fingerprint_task_wall_seconds,
+                    )
+                    logger.info(
+                        "Fingerprint stage throughput: decode=%.2f Msamples/s | FFT=%.1f frames/s | peak=%.1f frames/s | landmark=%.1f candidates/s | end_to_end=%.1f frames/s",
+                        input_samples / decode_active / 1_000_000 if decode_active > 0 else 0.0,
+                        fft_frames / fft_seconds if fft_seconds > 0 else 0.0,
+                        peak_frames / peak_seconds if peak_seconds > 0 else 0.0,
+                        landmark_candidates / landmark_seconds if landmark_seconds > 0 else 0.0,
+                        fft_frames / stage_wall_seconds,
+                    )
+                    # Timings are summed across files and therefore include
+                    # concurrent worker activity; they are not wall-clock slices.
                     # Release the selected GPU context before CPU pair comparison.
                     gpu_backends.clear()
 
