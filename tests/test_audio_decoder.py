@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from music_similarity.audio_decoder import iter_audio_blocks
+from music_similarity.memory_budget import MemoryBudget
 
 
 class AudioDecoderTests(unittest.TestCase):
@@ -36,6 +37,28 @@ class AudioDecoderTests(unittest.TestCase):
             self.assertAlmostEqual(block.start_seconds, expected_offset / sample_rate, places=6)
             expected_offset += block.samples.size
         self.assertAlmostEqual(expected_offset / sample_rate, 3.0, delta=0.02)
+
+    def test_memory_budget_reservation_is_released_by_consumer(self):
+        sample_rate = 8000
+        pcm = (np.zeros(sample_rate, dtype="<i2")).tobytes()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "budget.wav"
+            with wave.open(str(path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(sample_rate)
+                output.writeframes(pcm)
+
+            budget = MemoryBudget(128 * 1024)
+            for block in iter_audio_blocks(
+                path, sample_rate=sample_rate, block_seconds=0.25,
+                memory_budget=budget,
+            ):
+                self.assertIsNotNone(block.reservation)
+                self.assertGreater(budget.reserved_bytes, 0)
+                with block:
+                    self.assertGreater(block.samples.nbytes, 0)
+            self.assertEqual(budget.reserved_bytes, 0)
 
     def test_rejects_invalid_block_size(self):
         with self.assertRaises(ValueError):

@@ -1,27 +1,44 @@
 """Streaming audio decoding primitives.
 
-The decoder yields bounded mono float32 blocks and never collects a whole
-track in memory. It deliberately does not choose or claim a duplicate-
-detection fingerprint algorithm.
+The decoder yields bounded mono float32 blocks. Optional RAM reservations
+account for decoded frames and returned blocks while a consumer is using them.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Iterator
 
 import av
 import numpy as np
 
+from .memory_budget import MemoryBudget, MemoryReservation
+
 
 @dataclass(frozen=True)
 class AudioBlock:
-    """One contiguous mono audio block."""
+    """One contiguous mono audio block.
+
+    Call release() or use a with statement when memory_budget was supplied.
+    The reservation must remain held for as long as the consumer uses samples.
+    """
 
     index: int
     start_seconds: float
     sample_rate: int
     samples: np.ndarray
+    reservation: MemoryReservation | None = field(default=None, repr=False, compare=False)
+
+    def release(self) -> None:
+        if self.reservation is not None:
+            self.reservation.release()
+
+    def __enter__(self) -> "AudioBlock":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.release()
 
 
 def iter_audio_blocks(
@@ -29,12 +46,20 @@ def iter_audio_blocks(
     *,
     sample_rate: int = 22_050,
     block_seconds: float = 10.0,
+    memory_budget: MemoryBudget | None = None,
+    cancel_event: Event | None = None,
 ) -> Iterator[AudioBlock]:
     """Decode an audio file incrementally into bounded mono float32 blocks.
 
     PyAV/FFmpeg performs format decoding and resampling. A decoded frame may
-    be smaller than the requested block; in that case smaller blocks are
-    yielded rather than buffering unbounded data to fill an exact duration.
+    be smaller than the requested block; smaller blocks are yielded rather
+    than buffering unbounded data to fill an exact duration.
+
+    When memory_budget is provided, the decoded NumPy frame is reserved while
+    it is being split and each returned block owns an additional reservation.
+    Consumers must release each block after processing it. Cancellation while
+    waiting for RAM ends iteration cleanly. Native decoder-internal memory is
+    not included in this Python-side accounting.
     """
     if sample_rate < 1:
         raise ValueError("sample_rate must be positive")
@@ -45,42 +70,71 @@ def iter_audio_blocks(
     block_index = 0
     sample_offset = 0
 
+    def convert_frame(frame) -> Iterator[AudioBlock]:
+        nonlocal block_index, sample_offset
+        frame_samples = max(0, int(getattr(frame, "samples", 0) or 0))
+        layout = getattr(frame, "layout", None)
+        channel_count = max(1, int(getattr(layout, "nb_channels", 1) or 1))
+        frame_reservation = None
+        estimated_frame_bytes = frame_samples * channel_count * np.dtype(np.float32).itemsize
+        if memory_budget is not None and estimated_frame_bytes:
+            frame_reservation = memory_budget.reserve(
+                estimated_frame_bytes, cancel_event=cancel_event
+            )
+            if frame_reservation is None:
+                return
+
+        try:
+            data = np.asarray(frame.to_ndarray(), dtype=np.float32).reshape(-1)
+            for offset in range(0, data.size, max_samples):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                view = data[offset:offset + max_samples]
+                if view.size == 0:
+                    continue
+
+                block_reservation = None
+                if memory_budget is not None:
+                    block_reservation = memory_budget.reserve(
+                        int(view.size) * np.dtype(np.float32).itemsize,
+                        cancel_event=cancel_event,
+                    )
+                    if block_reservation is None:
+                        return
+
+                try:
+                    chunk = np.array(view, dtype=np.float32, copy=True, order="C")
+                except Exception:
+                    if block_reservation is not None:
+                        block_reservation.release()
+                    raise
+
+                block = AudioBlock(
+                    index=block_index,
+                    start_seconds=sample_offset / sample_rate,
+                    sample_rate=sample_rate,
+                    samples=chunk,
+                    reservation=block_reservation,
+                )
+                block_index += 1
+                sample_offset += int(chunk.size)
+                yield block
+        finally:
+            if frame_reservation is not None:
+                frame_reservation.release()
+
     with av.open(str(path), mode="r") as container:
-        audio_stream = next((s for s in container.streams if s.type == "audio"), None)
+        audio_stream = next((stream for stream in container.streams if stream.type == "audio"), None)
         if audio_stream is None:
-            raise ValueError(f"No audio stream found: {path}")
+            raise ValueError("No audio stream found: " + str(path))
 
         resampler = av.AudioResampler(
             format="fltp", layout="mono", rate=sample_rate
         )
         for decoded_frame in container.decode(audio_stream):
-            for frame in (resampler.resample(decoded_frame) or []):
-                data = np.asarray(frame.to_ndarray(), dtype=np.float32).reshape(-1)
-                for offset in range(0, data.size, max_samples):
-                    chunk = np.ascontiguousarray(data[offset:offset + max_samples])
-                    if chunk.size == 0:
-                        continue
-                    yield AudioBlock(
-                        index=block_index,
-                        start_seconds=sample_offset / sample_rate,
-                        sample_rate=sample_rate,
-                        samples=chunk,
-                    )
-                    block_index += 1
-                    sample_offset += int(chunk.size)
+            for resampled_frame in (resampler.resample(decoded_frame) or []):
+                yield from convert_frame(resampled_frame)
 
         # Flush delayed samples retained by the resampler.
-        for frame in (resampler.resample(None) or []):
-            data = np.asarray(frame.to_ndarray(), dtype=np.float32).reshape(-1)
-            for offset in range(0, data.size, max_samples):
-                chunk = np.ascontiguousarray(data[offset:offset + max_samples])
-                if chunk.size == 0:
-                    continue
-                yield AudioBlock(
-                    index=block_index,
-                    start_seconds=sample_offset / sample_rate,
-                    sample_rate=sample_rate,
-                    samples=chunk,
-                )
-                block_index += 1
-                sample_offset += int(chunk.size)
+        for resampled_frame in (resampler.resample(None) or []):
+            yield from convert_frame(resampled_frame)
