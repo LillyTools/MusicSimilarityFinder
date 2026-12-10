@@ -1,33 +1,32 @@
 """Qt models used by the desktop interface."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
-
-def format_bytes(value: int) -> str:
-    size = float(max(0, value))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
-            return f"{size:,.1f} {unit}" if unit != "B" else f"{int(size)} B"
-        size /= 1024
-    return f"{size:,.1f} TB"
+from .i18n import tr
 
 
 class AudioFilesModel(QAbstractTableModel):
-    HEADERS = ("파일명", "폴더", "형식", "재생시간")
-
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, language: str = "en") -> None:
         super().__init__(parent)
         self._rows: list[dict[str, Any]] = []
+        self.language = language
+
+    def headers(self) -> tuple[str, ...]:
+        return (
+            tr("filename", self.language),
+            tr("folder", self.language),
+            tr("format", self.language),
+            tr("duration", self.language),
+        )
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self.HEADERS)
+        return 0 if parent.isValid() else 4
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):
@@ -44,15 +43,17 @@ class AudioFilesModel(QAbstractTableModel):
             if column == 3:
                 duration = row.get("duration_seconds")
                 if duration is None:
-                    return "정보 없음"
-                seconds = int(round(float(duration)))
-                return f"{seconds // 60:02d}:{seconds % 60:02d}"
+                    return tr("unknown", self.language)
+                seconds = max(0, int(round(float(duration))))
+                hours, remainder = divmod(seconds, 3600)
+                minutes, seconds = divmod(remainder, 60)
+                return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         if role == Qt.ItemDataRole.ToolTipRole:
             details = [row.get("path", "")]
             if row.get("sample_rate"):
-                details.append(f"샘플레이트: {row['sample_rate']} Hz")
+                details.append(f"{tr('sample_rate', self.language)}: {row['sample_rate']} Hz")
             if row.get("channels"):
-                details.append(f"채널: {row['channels']}")
+                details.append(f"{tr('channels', self.language)}: {row['channels']}")
             return "\n".join(details)
         if role == Qt.ItemDataRole.UserRole:
             return row
@@ -63,9 +64,22 @@ class AudioFilesModel(QAbstractTableModel):
     def headerData(self, section: int, orientation: Qt.Orientation,
                    role: int = Qt.ItemDataRole.DisplayRole):
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            if 0 <= section < len(self.HEADERS):
-                return self.HEADERS[section]
+            headers = self.headers()
+            if 0 <= section < len(headers):
+                return headers[section]
         return None
+
+    def set_language(self, language: str) -> None:
+        if self.language == language:
+            return
+        self.language = language
+        self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 3)
+        if self._rows:
+            self.dataChanged.emit(
+                self.index(0, 3),
+                self.index(len(self._rows) - 1, 3),
+                [Qt.ItemDataRole.DisplayRole],
+            )
 
     def clear(self) -> None:
         self.beginResetModel()

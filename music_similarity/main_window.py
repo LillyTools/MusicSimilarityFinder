@@ -1,19 +1,20 @@
-"""Main desktop window and folder/search workflow."""
+"""Main desktop window with localized text and drag-and-drop folder support."""
 from __future__ import annotations
 
 import logging
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QDir, QModelIndex
-from PySide6.QtGui import QAction
+from PySide6.QtCore import Qt, QDir, QModelIndex, QTimer, Signal, QUrl
+from PySide6.QtGui import QAction, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QFileSystemModel, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
     QStatusBar, QTabWidget, QTableView, QTreeView, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit,
+    QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit, QToolBar, QSizePolicy,
 )
 
+from .i18n import resolve_language, tr
 from .models import AudioFilesModel
 from .scanner import ScanWorker
 from .settings import save_settings
@@ -22,91 +23,180 @@ from .settings_dialog import SettingsDialog
 logger = logging.getLogger(__name__)
 
 
+def _dropped_local_directories(event) -> list[str]:
+    mime = event.mimeData()
+    if not mime.hasUrls():
+        return []
+    paths: list[str] = []
+    for url in mime.urls():
+        if isinstance(url, QUrl) and url.isLocalFile():
+            path = os.path.abspath(url.toLocalFile())
+            if os.path.isdir(path):
+                paths.append(path)
+    return paths
+
+
+class FolderDropTreeView(QTreeView):
+    folders_dropped = Signal(list)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self.setDropIndicatorShown(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if _dropped_local_directories(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if _dropped_local_directories(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = _dropped_local_directories(event)
+        if paths:
+            self.folders_dropped.emit(paths)
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+
+class FolderDropList(QTreeWidget):
+    folders_dropped = Signal(list)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self.setDropIndicatorShown(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if _dropped_local_directories(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if _dropped_local_directories(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = _dropped_local_directories(event)
+        if paths:
+            self.folders_dropped.emit(paths)
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: dict, settings_path: Path) -> None:
         super().__init__()
         self.settings = settings
         self.settings_path = settings_path
+        self.language = resolve_language(settings.get("ui", {}).get("language", "auto"))
         self.worker: ScanWorker | None = None
         self.scanning = False
         self.paused = False
-        self._scan_errors = 0
         self._last_scan_summary: tuple[int, int, int] | None = None
+        self._adjusting_file_columns = False
 
-        self.setWindowTitle("Music Similarity Finder")
+        self.setAcceptDrops(True)
         self.resize(
             int(settings["ui"].get("window_width", 1280)),
             int(settings["ui"].get("window_height", 820)),
         )
-
         self._build_actions()
         self._build_ui()
         self._load_folder_roots()
         self._restore_ui_state()
+        self.setWindowTitle(tr("app_title", self.language))
 
         warning = settings.get("_load_warning")
         if warning:
             self.statusBar().showMessage(str(warning), 10000)
 
     def _build_actions(self) -> None:
-        self.action_add_folder = QAction("폴더 추가", self)
+        self.action_add_folder = QAction(self)
         self.action_add_folder.triggered.connect(self.add_folder_dialog)
-
-        self.action_start = QAction("검사 시작", self)
+        self.action_start = QAction(self)
         self.action_start.triggered.connect(self.start_scan)
-
-        self.action_pause = QAction("일시정지", self)
+        self.action_pause = QAction(self)
         self.action_pause.setEnabled(False)
         self.action_pause.triggered.connect(self.toggle_pause)
-
-        self.action_stop = QAction("중지", self)
+        self.action_stop = QAction(self)
         self.action_stop.setEnabled(False)
         self.action_stop.triggered.connect(self.stop_scan)
-
-        self.action_settings = QAction("설정", self)
+        self.action_settings = QAction(self)
         self.action_settings.triggered.connect(self.open_settings)
-
-        self.action_exit = QAction("종료", self)
+        self.action_exit = QAction(self)
         self.action_exit.triggered.connect(self.close)
+        self.action_about = QAction(self)
+        self.action_about.triggered.connect(self.show_about)
+        self._retranslate_actions()
 
     def _build_ui(self) -> None:
-        file_menu = self.menuBar().addMenu("파일")
-        file_menu.addAction(self.action_add_folder)
-        file_menu.addSeparator()
-        file_menu.addAction(self.action_exit)
+        self.file_menu = self.menuBar().addMenu("")
+        self.file_menu.addAction(self.action_add_folder)
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(self.action_exit)
 
-        scan_menu = self.menuBar().addMenu("검색")
-        scan_menu.addAction(self.action_start)
-        scan_menu.addAction(self.action_pause)
-        scan_menu.addAction(self.action_stop)
+        self.search_menu = self.menuBar().addMenu("")
+        self.search_menu.addAction(self.action_start)
+        self.search_menu.addAction(self.action_pause)
+        self.search_menu.addAction(self.action_stop)
 
-        tools_menu = self.menuBar().addMenu("도구")
-        tools_menu.addAction(self.action_settings)
+        self.help_menu = self.menuBar().addMenu("")
+        self.help_menu.addAction(self.action_about)
 
-        toolbar = self.addToolBar("작업")
-        toolbar.setMovable(False)
-        toolbar.addAction(self.action_add_folder)
-        toolbar.addSeparator()
-        toolbar.addAction(self.action_start)
-        toolbar.addAction(self.action_pause)
-        toolbar.addAction(self.action_stop)
-        toolbar.addSeparator()
-        toolbar.addAction(self.action_settings)
+        self.main_toolbar = QToolBar(self)
+        self.main_toolbar.setMovable(False)
+        self.main_toolbar.setFloatable(False)
+        self.main_toolbar.addAction(self.action_add_folder)
+        self.main_toolbar.addSeparator()
+        self.main_toolbar.addAction(self.action_start)
+        self.main_toolbar.addAction(self.action_pause)
+        self.main_toolbar.addAction(self.action_stop)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.main_toolbar)
+
+        # A separate right-side toolbar keeps settings away from the repeated
+        # File/Search menu commands while retaining quick access.
+        self.right_toolbar = QToolBar(self)
+        self.right_toolbar.setMovable(False)
+        self.right_toolbar.setFloatable(False)
+        self.right_toolbar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.right_toolbar.addWidget(spacer)
+        self.right_toolbar.addAction(self.action_settings)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.right_toolbar)
 
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
-
         self.folder_tab = self._create_folder_tab()
         self.results_tab = self._create_results_tab()
         self.analysis_tab = self._create_analysis_tab()
-        self.tabs.addTab(self.folder_tab, "Folders")
-        self.tabs.addTab(self.results_tab, "Results: Audio")
-        self.tabs.addTab(self.analysis_tab, "Analysis")
+        self.tabs.addTab(self.folder_tab, "")
+        self.tabs.addTab(self.results_tab, "")
+        self.tabs.addTab(self.analysis_tab, "")
         self.tabs.currentChanged.connect(self._save_ui_state)
 
         status = QStatusBar()
         self.setStatusBar(status)
-        self.status_label = QLabel("준비")
+        self.status_label = QLabel()
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedWidth(190)
         self.progress_bar.setRange(0, 1)
@@ -114,87 +204,142 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         status.addWidget(self.status_label, 1)
         status.addPermanentWidget(self.progress_bar)
+        self._retranslate_ui()
 
     def _create_folder_tab(self) -> QWidget:
         page = QWidget()
         page_layout = QVBoxLayout(page)
-
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(7)
+
         left = QWidget()
+        left.setMinimumWidth(250)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
 
-        left_layout.addWidget(QLabel("폴더 탐색"))
+        self.folder_explorer_label = QLabel()
+        left_layout.addWidget(self.folder_explorer_label)
+
         self.folder_model = QFileSystemModel(self)
         self.folder_model.setFilter(
             QDir.Filter.AllDirs | QDir.Filter.NoDotAndDotDot | QDir.Filter.Drives
         )
         self.folder_model.setRootPath("")
-        self.folder_tree_view = QTreeView()
+        self.folder_tree_view = FolderDropTreeView()
         self.folder_tree_view.setModel(self.folder_model)
         self.folder_tree_view.setRootIndex(QModelIndex())
         self.folder_tree_view.setHeaderHidden(True)
         self.folder_tree_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.folder_tree_view.folders_dropped.connect(self.add_dropped_folders)
         for column in range(1, 4):
             self.folder_tree_view.hideColumn(column)
         self.folder_tree_view.doubleClicked.connect(self._add_tree_selection)
         left_layout.addWidget(self.folder_tree_view, 3)
 
+        self.folder_drop_hint = QLabel()
+        self.folder_drop_hint.setWordWrap(True)
+        self.folder_drop_hint.setStyleSheet("color: palette(mid); padding: 3px;")
+        left_layout.addWidget(self.folder_drop_hint)
+
         folder_buttons = QHBoxLayout()
-        self.add_selected_button = QPushButton("선택 폴더 추가")
+        self.add_selected_button = QPushButton()
         self.add_selected_button.clicked.connect(self._add_tree_selection)
-        self.add_manual_button = QPushButton("찾아보기")
+        self.add_manual_button = QPushButton()
         self.add_manual_button.clicked.connect(self.add_folder_dialog)
-        self.remove_folder_button = QPushButton("목록에서 제거")
+        self.remove_folder_button = QPushButton()
         self.remove_folder_button.clicked.connect(self.remove_selected_folders)
         folder_buttons.addWidget(self.add_selected_button)
         folder_buttons.addWidget(self.add_manual_button)
         folder_buttons.addWidget(self.remove_folder_button)
         left_layout.addLayout(folder_buttons)
 
-        left_layout.addWidget(QLabel("검색 대상 폴더"))
-        self.folder_list = QTreeWidget()
-        self.folder_list.setHeaderLabels(["검색 경로"])
+        self.target_folders_label = QLabel()
+        left_layout.addWidget(self.target_folders_label)
+        self.folder_list = FolderDropList()
+        self.folder_list.setHeaderLabels([""])
         self.folder_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.folder_list.itemChanged.connect(self._folder_item_changed)
+        self.folder_list.folders_dropped.connect(self.add_dropped_folders)
+        self.folder_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.folder_list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.folder_list.header().setStretchLastSection(False)
+        self.folder_list.header().resizeSection(0, 340)
+        self.folder_list.setToolTip(tr("folder_drop_tooltip", self.language))
         left_layout.addWidget(self.folder_list, 2)
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        self.file_heading = QLabel("검색 대상에서 발견한 오디오 파일")
+        self.file_heading = QLabel()
         right_layout.addWidget(self.file_heading)
 
-        self.files_model = AudioFilesModel(self)
+        self.files_model = AudioFilesModel(parent=self, language=self.language)
         self.files_view = QTableView()
         self.files_view.setModel(self.files_model)
         self.files_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.files_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.files_view.setAlternatingRowColors(True)
         self.files_view.setSortingEnabled(False)
-        self.files_view.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.files_view.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.files_view.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.files_view.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        right_layout.addWidget(self.files_view)
+        self.files_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        header = self.files_view.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(False)
+        header.sectionResized.connect(self._on_file_column_resized)
+        self.files_view.setToolTip(tr("resize_columns_tip", self.language))
+        self._apply_fixed_file_columns()
+        QTimer.singleShot(0, self._balance_file_columns)
 
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
+        splitter.setSizes([360, 920])
         page_layout.addWidget(splitter)
+        self.folder_splitter = splitter
         return page
+
+    def _apply_fixed_file_columns(self) -> None:
+        metrics = self.files_view.fontMetrics()
+        format_width = metrics.horizontalAdvance("MMMMM") + 18
+        duration_width = metrics.horizontalAdvance("00:00:00") + 22
+        self.file_format_width = format_width
+        self.file_duration_width = duration_width
+        header = self.files_view.horizontalHeader()
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(2, format_width)
+        header.resizeSection(3, duration_width)
+
+    def _balance_file_columns(self) -> None:
+        if not hasattr(self, "files_view"):
+            return
+        viewport_width = self.files_view.viewport().width()
+        remaining = max(220, viewport_width - self.file_format_width - self.file_duration_width)
+        ratio = float(self.settings.get("ui", {}).get("file_name_column_ratio", 0.5))
+        ratio = min(0.8, max(0.2, ratio))
+        self._adjusting_file_columns = True
+        self.files_view.setColumnWidth(0, int(remaining * ratio))
+        self.files_view.setColumnWidth(1, remaining - int(remaining * ratio))
+        self._adjusting_file_columns = False
+
+    def _on_file_column_resized(self, logical_index: int, _old_size: int, _new_size: int) -> None:
+        if self._adjusting_file_columns or logical_index not in (0, 1):
+            return
+        first = self.files_view.columnWidth(0)
+        second = self.files_view.columnWidth(1)
+        total = first + second
+        if total > 0:
+            self.settings.setdefault("ui", {})["file_name_column_ratio"] = min(0.8, max(0.2, first / total))
+            self._save_settings()
 
     def _create_results_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        title = QLabel("오디오 유사본 그룹")
-        title.setStyleSheet("font-size: 16px; font-weight: 600;")
-        layout.addWidget(title)
-        self.results_message = QLabel(
-            "아직 오디오 지문 분석 엔진이 연결되지 않았습니다.\n"
-            "현재 구현은 검색 폴더 관리와 오디오 파일 인덱싱 단계입니다."
-        )
+        self.results_title = QLabel()
+        self.results_title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        layout.addWidget(self.results_title)
+        self.results_message = QLabel()
         self.results_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.results_message.setWordWrap(True)
         layout.addWidget(self.results_message, 1)
@@ -203,37 +348,128 @@ class MainWindow(QMainWindow):
     def _create_analysis_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.addWidget(QLabel("작업 및 분석 상태"))
+        self.analysis_title = QLabel()
+        layout.addWidget(self.analysis_title)
         self.analysis_log = QPlainTextEdit()
         self.analysis_log.setReadOnly(True)
-        self.analysis_log.setPlaceholderText("검색 작업 상태와 오류가 여기에 표시됩니다.")
         layout.addWidget(self.analysis_log)
         return page
+
+    def _retranslate_actions(self) -> None:
+        language = self.language
+        self.action_add_folder.setText(tr("add_folder", language))
+        self.action_start.setText(tr("start_scan", language))
+        self.action_pause.setText(tr("resume" if self.paused else "pause", language))
+        self.action_stop.setText(tr("stop", language))
+        self.action_settings.setText(tr("settings", language))
+        self.action_exit.setText(tr("exit", language))
+        self.action_about.setText(tr("about", language))
+        self.action_add_folder.setToolTip(tr("folder_drop_tooltip", language))
+        self.action_start.setToolTip(tr("start_scan", language))
+        self.action_pause.setToolTip(tr("resume" if self.paused else "pause", language))
+        self.action_stop.setToolTip(tr("stop", language))
+        self.action_settings.setToolTip(tr("settings", language))
+
+    def _retranslate_ui(self) -> None:
+        language = self.language
+        self.setWindowTitle(tr("app_title", language))
+        self.file_menu.setTitle(tr("menu_file", language))
+        self.search_menu.setTitle(tr("menu_search", language))
+        self.help_menu.setTitle(tr("menu_help", language))
+        self.main_toolbar.setWindowTitle(tr("toolbar_main", language))
+        self.right_toolbar.setWindowTitle(tr("toolbar_right", language))
+        self.tabs.setTabText(0, tr("tab_folders", language))
+        self.tabs.setTabText(1, tr("tab_results", language))
+        self.tabs.setTabText(2, tr("tab_analysis", language))
+        self.folder_explorer_label.setText(tr("folder_explorer", language))
+        self.folder_drop_hint.setText(tr("folder_drop_hint", language))
+        self.add_selected_button.setText(tr("add_selected", language))
+        self.add_manual_button.setText(tr("browse", language))
+        self.remove_folder_button.setText(tr("remove_selected", language))
+        self.target_folders_label.setText(tr("target_folders", language))
+        self.folder_list.setHeaderLabels([tr("target_folders", language)])
+        self.file_heading.setText(tr("target_files", language))
+        self.results_title.setText(tr("results_title", language))
+        self.results_message.setText(tr("results_not_ready", language))
+        self.analysis_title.setText(tr("analysis_title", language))
+        self.analysis_log.setPlaceholderText(tr("analysis_placeholder", language))
+        self.folder_list.setToolTip(tr("folder_drop_tooltip", language))
+        self.files_view.setToolTip(tr("resize_columns_tip", language))
+        self.files_model.set_language(language)
+        if not self.scanning:
+            self.status_label.setText(tr("ready", language))
+        self._retranslate_actions()
+        self._update_folder_count()
+
+    def _create_menu_about(self) -> None:
+        pass
 
     def _load_folder_roots(self) -> None:
         for folder in self.settings.get("folders", []):
             self._append_folder_item(str(folder), save=False)
         self._update_folder_count()
 
-    def _append_folder_item(self, path: str, save: bool = True) -> None:
+    def _append_folder_item(self, path: str, save: bool = True) -> bool:
         absolute = os.path.abspath(os.path.expanduser(path))
-        normalized = os.path.normcase(os.path.normpath(absolute))
+        if not os.path.isdir(absolute):
+            return False
+        normalized = os.path.normcase(os.path.normpath(os.path.realpath(absolute)))
         for index in range(self.folder_list.topLevelItemCount()):
             item = self.folder_list.topLevelItem(index)
-            existing = os.path.normcase(os.path.normpath(item.data(0, Qt.ItemDataRole.UserRole)))
+            existing_path = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+            existing = os.path.normcase(os.path.normpath(os.path.realpath(existing_path)))
             if existing == normalized:
-                return
+                return False
 
         item = QTreeWidgetItem([absolute])
         item.setData(0, Qt.ItemDataRole.UserRole, absolute)
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(0, Qt.CheckState.Checked)
-        if not os.path.isdir(absolute):
-            item.setToolTip(0, "폴더에 접근할 수 없습니다. 연결 후 다시 사용할 수 있습니다.")
+        item.setToolTip(0, absolute)
         self.folder_list.addTopLevelItem(item)
         self._update_folder_count()
         if save:
             self._persist_folders()
+        return True
+
+    def add_dropped_folders(self, paths: list[str]) -> None:
+        added = 0
+        ignored_files = 0
+        for path in paths:
+            if os.path.isdir(path):
+                added += int(self._append_folder_item(path, save=False))
+            else:
+                ignored_files += 1
+        if added:
+            self._persist_folders()
+            self.statusBar().showMessage(tr("drop_added", self.language, count=added), 5000)
+        elif ignored_files:
+            self.statusBar().showMessage(tr("drop_only_folders", self.language), 5000)
+        else:
+            self.statusBar().showMessage(tr("drop_none", self.language), 3500)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if _dropped_local_directories(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if _dropped_local_directories(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = _dropped_local_directories(event)
+        if paths:
+            self.add_dropped_folders(paths)
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
 
     def _add_tree_selection(self, *_args) -> None:
         index = self.folder_tree_view.currentIndex()
@@ -241,10 +477,11 @@ class MainWindow(QMainWindow):
             return
         path = self.folder_model.filePath(index)
         if os.path.isdir(path):
-            self._append_folder_item(path)
+            if self._append_folder_item(path):
+                self.statusBar().showMessage(tr("drop_added", self.language, count=1), 3000)
 
     def add_folder_dialog(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "검색 폴더 선택")
+        path = QFileDialog.getExistingDirectory(self, tr("folder_picker_title", self.language))
         if path:
             self._append_folder_item(path)
 
@@ -279,7 +516,7 @@ class MainWindow(QMainWindow):
 
     def _update_folder_count(self) -> None:
         self.file_heading.setText(
-            f"검색 대상에서 발견한 오디오 파일 — {self.files_model.rowCount():,}개"
+            f"{tr('target_files', self.language)} — {self.files_model.rowCount():,} {tr('file_count_suffix', self.language)}"
         )
 
     def start_scan(self) -> None:
@@ -287,21 +524,23 @@ class MainWindow(QMainWindow):
             return
         roots = self._selected_folders()
         if not roots:
-            QMessageBox.information(self, "검색 폴더 필요", "먼저 검색 대상 폴더를 하나 이상 추가하고 체크하세요.")
+            QMessageBox.information(
+                self, tr("need_folder_title", self.language),
+                tr("need_folder_message", self.language)
+            )
             return
 
         self.files_model.clear()
-        self._scan_errors = 0
         self.scanning = True
         self.paused = False
         self.action_start.setEnabled(False)
         self.action_pause.setEnabled(True)
-        self.action_pause.setText("일시정지")
+        self.action_pause.setText(tr("pause", self.language))
         self.action_stop.setEnabled(True)
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
-        self.status_label.setText("폴더 검색 시작...")
-        self.analysis_log.appendPlainText(f"검색 시작: {len(roots)}개 폴더")
+        self.status_label.setText(tr("scan_started", self.language, count=len(roots)))
+        self.analysis_log.appendPlainText(tr("scan_started", self.language, count=len(roots)))
 
         self.worker = ScanWorker(
             roots,
@@ -322,11 +561,10 @@ class MainWindow(QMainWindow):
 
     def _on_scan_progress(self, current_path: str, directories: int, files: int) -> None:
         self.status_label.setText(
-            f"검색 중: 폴더 {directories:,}개 · 오디오 파일 {files:,}개 · {current_path}"
+            tr("scan_progress", self.language, dirs=directories, files=files, path=current_path)
         )
 
     def _on_scan_error(self, message: str) -> None:
-        self._scan_errors += 1
         self.analysis_log.appendPlainText(message)
         logger.warning(message)
 
@@ -336,22 +574,21 @@ class MainWindow(QMainWindow):
         if self.paused:
             self.worker.resume()
             self.paused = False
-            self.action_pause.setText("일시정지")
-            self.status_label.setText("검색 재개")
+            self.action_pause.setText(tr("pause", self.language))
+            self.status_label.setText(tr("scan_resumed", self.language))
         else:
             self.worker.pause()
             self.paused = True
-            self.action_pause.setText("재개")
-            self.status_label.setText("검색 일시정지")
+            self.action_pause.setText(tr("resume", self.language))
+            self.status_label.setText(tr("scan_paused", self.language))
 
     def stop_scan(self) -> None:
         if self.worker and self.scanning:
             self.worker.cancel()
-            self.status_label.setText("검색 중지 요청...")
+            self.status_label.setText(tr("scan_stop_requested", self.language))
             self.action_stop.setEnabled(False)
 
     def _on_scan_finished(self, files: int, errors: int, directories: int) -> None:
-        # Keep the QThread object alive until its inherited finished signal arrives.
         self._last_scan_summary = (files, errors, directories)
 
     def _on_worker_thread_finished(self) -> None:
@@ -360,14 +597,15 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.action_start.setEnabled(True)
         self.action_pause.setEnabled(False)
-        self.action_pause.setText("일시정지")
+        self.action_pause.setText(tr("pause", self.language))
         self.action_stop.setEnabled(False)
         self._update_folder_count()
 
         if self._last_scan_summary is not None:
             files, errors, directories = self._last_scan_summary
-            message = (
-                f"검색 완료: 오디오 파일 {files:,}개 · 폴더 {directories:,}개 · 오류 {errors:,}개"
+            message = tr(
+                "scan_stopped_or_done", self.language,
+                files=files, dirs=directories, errors=errors
             )
             self.status_label.setText(message)
             self.analysis_log.appendPlainText(message)
@@ -380,18 +618,30 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
 
     def open_settings(self) -> None:
-        dialog = SettingsDialog(self.settings, self)
+        dialog = SettingsDialog(self.settings, self.language, self)
         if dialog.exec() == dialog.DialogCode.Accepted:
+            old_language = self.language
             self.settings = dialog.values
+            self.language = resolve_language(self.settings["ui"].get("language", "auto"))
             self._save_settings()
-            self.status_label.setText("설정을 저장했습니다.")
+            self._retranslate_ui()
+            if old_language != self.language:
+                self.statusBar().showMessage(tr("settings_saved", self.language), 4000)
+            else:
+                self.statusBar().showMessage(tr("settings_saved", self.language), 4000)
+
+    def show_about(self) -> None:
+        QMessageBox.about(self, tr("about", self.language), tr("about_message", self.language))
 
     def _save_settings(self) -> None:
         try:
             save_settings(self.settings, self.settings_path)
         except OSError as exc:
             logger.exception("Could not save settings")
-            QMessageBox.warning(self, "설정 저장 오류", f"설정을 저장하지 못했습니다.\n{exc}")
+            QMessageBox.warning(
+                self, tr("settings_save_error", self.language),
+                tr("settings_save_error_message", self.language, error=exc)
+            )
 
     def _restore_ui_state(self) -> None:
         self.tabs.setCurrentIndex(int(self.settings["ui"].get("last_tab", 0)))
@@ -401,13 +651,18 @@ class MainWindow(QMainWindow):
             self.settings["ui"]["last_tab"] = int(index)
         self._save_settings()
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "files_view"):
+            QTimer.singleShot(0, self._balance_file_columns)
+
     def closeEvent(self, event) -> None:
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             if not self.worker.wait(5000):
                 QMessageBox.warning(
-                    self, "검색 작업 종료 중",
-                    "검색 작업이 아직 종료되지 않았습니다. 작업이 종료된 후 다시 닫아 주세요."
+                    self, tr("scan_stop_requested", self.language),
+                    "The scanner is still shutting down. Wait for it to stop, then close the window."
                 )
                 event.ignore()
                 return
@@ -416,3 +671,4 @@ class MainWindow(QMainWindow):
         self._persist_folders()
         self._save_settings()
         super().closeEvent(event)
+

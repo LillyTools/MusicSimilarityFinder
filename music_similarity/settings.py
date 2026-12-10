@@ -53,6 +53,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "window_width": 1280,
         "window_height": 820,
         "last_tab": 0,
+        "language": "auto",
+        "file_name_column_ratio": 0.5,
     },
 }
 
@@ -166,6 +168,15 @@ def load_settings() -> tuple[dict[str, Any], Path]:
             settings["ui"]["last_tab"] = min(2, max(0, int(settings["ui"].get("last_tab", 0))))
         except (TypeError, ValueError):
             settings["ui"]["last_tab"] = 0
+        if settings["ui"].get("language") not in ("auto", "ko", "en"):
+            settings["ui"]["language"] = "auto"
+        try:
+            ratio = float(settings["ui"].get("file_name_column_ratio", 0.5))
+            if not math.isfinite(ratio):
+                raise ValueError("Invalid column ratio")
+            settings["ui"]["file_name_column_ratio"] = min(0.8, max(0.2, ratio))
+        except (TypeError, ValueError):
+            settings["ui"]["file_name_column_ratio"] = 0.5
 
         return settings, settings_path
     except (OSError, json.JSONDecodeError, ValueError) as exc:
