@@ -1129,6 +1129,8 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Hardware-free tests mock pyopencl and pyvkfft and compare adapter magnitudes against numpy.fft.rfft. Real AMD and NVIDIA execution and performance still require device validation.
 
 
+- `check_opencl.bat` runs only with `.venv-opencl` and prints the Python executable, PyOpenCL/PyVkFFT versions, all OpenCL platforms, every GPU device, device vendor, driver version, memory, availability, and compiler availability. Use it to separate a missing Python package from a missing Windows OpenCL ICD.
+
 ## 35. CPU-parallel pair comparison
 
 - Pairwise comparison uses ProcessPoolExecutor when the effective CPU worker count exceeds one. Resolve the worker count with the same CPU/IO/RAM limits as fingerprint extraction.
