@@ -53,15 +53,15 @@ def iter_audio_blocks(
 ) -> Iterator[AudioBlock]:
     """Decode an audio file incrementally into bounded mono float32 blocks.
 
-    PyAV/FFmpeg performs format decoding and resampling. A decoded frame may
-    be smaller than the requested block; smaller blocks are yielded rather
-    than buffering unbounded data to fill an exact duration.
+    PyAV/FFmpeg performs format decoding and resampling. Small codec frames are
+    accumulated into bounded blocks up to block_seconds, reducing downstream
+    FFT batch fragmentation. The final block may be shorter.
 
-    When memory_budget is provided, the decoded NumPy frame is reserved while
-    it is being split and each returned block owns an additional reservation.
-    Consumers must release each block after processing it. Cancellation while
-    waiting for RAM ends iteration cleanly. Native decoder-internal memory is
-    not included in this Python-side accounting.
+    When memory_budget is provided, both the decoded NumPy frame and the
+    assembled output block are reserved. Each returned block owns its output
+    reservation, which consumers must release after processing it.
+    Cancellation while waiting for RAM ends iteration cleanly. Native
+    decoder-internal memory is not included in this Python-side accounting.
     """
     if sample_rate < 1:
         raise ValueError("sample_rate must be positive")
@@ -77,11 +77,56 @@ def iter_audio_blocks(
         ) from exc
 
     max_samples = max(1, int(round(sample_rate * block_seconds)))
+    block_bytes = max_samples * np.dtype(np.float32).itemsize
     block_index = 0
     sample_offset = 0
+    pending: np.ndarray | None = None
+    pending_size = 0
+    pending_reservation: MemoryReservation | None = None
+
+    def ensure_pending_buffer() -> bool:
+        nonlocal pending, pending_reservation
+        if pending is not None:
+            return True
+        reservation = None
+        if memory_budget is not None:
+            reservation = memory_budget.reserve(
+                block_bytes, cancel_event=cancel_event
+            )
+            if reservation is None:
+                return False
+        try:
+            pending = np.empty(max_samples, dtype=np.float32)
+        except Exception:
+            if reservation is not None:
+                reservation.release()
+            raise
+        pending_reservation = reservation
+        return True
+
+    def take_pending_block() -> AudioBlock | None:
+        nonlocal block_index, sample_offset
+        nonlocal pending, pending_size, pending_reservation
+        if pending is None or pending_size <= 0:
+            return None
+        size = pending_size
+        block = AudioBlock(
+            index=block_index,
+            start_seconds=sample_offset / sample_rate,
+            sample_rate=sample_rate,
+            samples=pending[:size],
+            reservation=pending_reservation,
+        )
+        block_index += 1
+        sample_offset += size
+        # Transfer ownership of the buffer and its reservation to the consumer.
+        pending = None
+        pending_size = 0
+        pending_reservation = None
+        return block
 
     def convert_frame(frame) -> Iterator[AudioBlock]:
-        nonlocal block_index, sample_offset
+        nonlocal pending_size
         frame_samples = max(0, int(getattr(frame, "samples", 0) or 0))
         layout = getattr(frame, "layout", None)
         channel_count = max(1, int(getattr(layout, "nb_channels", 1) or 1))
@@ -96,86 +141,81 @@ def iter_audio_blocks(
 
         try:
             data = np.asarray(frame.to_ndarray(), dtype=np.float32).reshape(-1)
-            for offset in range(0, data.size, max_samples):
+            offset = 0
+            while offset < data.size:
                 if cancel_event is not None and cancel_event.is_set():
                     return
-                view = data[offset:offset + max_samples]
-                if view.size == 0:
-                    continue
+                if not ensure_pending_buffer():
+                    return
 
-                block_reservation = None
-                if memory_budget is not None:
-                    block_reservation = memory_budget.reserve(
-                        int(view.size) * np.dtype(np.float32).itemsize,
-                        cancel_event=cancel_event,
-                    )
-                    if block_reservation is None:
-                        return
+                count = min(max_samples - pending_size, data.size - offset)
+                if count <= 0:
+                    break
+                pending[pending_size:pending_size + count] = data[offset:offset + count]
+                pending_size += count
+                offset += count
 
-                try:
-                    chunk = np.array(view, dtype=np.float32, copy=True, order="C")
-                except Exception:
-                    if block_reservation is not None:
-                        block_reservation.release()
-                    raise
-
-                block = AudioBlock(
-                    index=block_index,
-                    start_seconds=sample_offset / sample_rate,
-                    sample_rate=sample_rate,
-                    samples=chunk,
-                    reservation=block_reservation,
-                )
-                block_index += 1
-                sample_offset += int(chunk.size)
-                yield block
+                if pending_size >= max_samples:
+                    block = take_pending_block()
+                    if block is not None:
+                        yield block
         finally:
             if frame_reservation is not None:
                 frame_reservation.release()
 
-    with av.open(str(path), mode="r") as container:
-        audio_stream = next((stream for stream in container.streams if stream.type == "audio"), None)
-        if audio_stream is None:
-            raise ValueError("No audio stream found: " + str(path))
+    try:
+        with av.open(str(path), mode="r") as container:
+            audio_stream = next((stream for stream in container.streams if stream.type == "audio"), None)
+            if audio_stream is None:
+                raise ValueError("No audio stream found: " + str(path))
 
-        resampler = av.AudioResampler(
-            format="fltp", layout="mono", rate=sample_rate
-        )
-        invalid_packets = 0
-        decoded_frame_count = 0
-        # Decode packets individually so one damaged MP3/AAC packet does not
-        # abort the entire file. Subsequent packets may still be recoverable.
-        for packet in container.demux(audio_stream):
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            try:
-                decoded_frames = packet.decode()
-            except av.error.InvalidDataError as exc:
-                invalid_packets += 1
+            resampler = av.AudioResampler(
+                format="fltp", layout="mono", rate=sample_rate
+            )
+            invalid_packets = 0
+            decoded_frame_count = 0
+            # Decode packets individually so one damaged MP3/AAC packet does not
+            # abort the entire file. Subsequent packets may still be recoverable.
+            for packet in container.demux(audio_stream):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                try:
+                    decoded_frames = packet.decode()
+                except av.error.InvalidDataError as exc:
+                    invalid_packets += 1
+                    logger.warning(
+                        "Skipping invalid audio packet %d in %s: %s",
+                        invalid_packets,
+                        path,
+                        exc,
+                    )
+                    continue
+
+                for decoded_frame in decoded_frames:
+                    decoded_frame_count += 1
+                    for resampled_frame in (resampler.resample(decoded_frame) or []):
+                        yield from convert_frame(resampled_frame)
+
+            # Flush delayed samples retained by the resampler.
+            for resampled_frame in (resampler.resample(None) or []):
+                yield from convert_frame(resampled_frame)
+
+            if invalid_packets:
                 logger.warning(
-                    "Skipping invalid audio packet %d in %s: %s",
+                    "Audio decoding completed with %d skipped invalid packet(s): %s",
                     invalid_packets,
                     path,
-                    exc,
                 )
-                continue
+                if decoded_frame_count == 0:
+                    raise RuntimeError(
+                        f"No audio frames could be decoded; {invalid_packets} invalid packet(s): {path}"
+                    )
 
-            for decoded_frame in decoded_frames:
-                decoded_frame_count += 1
-                for resampled_frame in (resampler.resample(decoded_frame) or []):
-                    yield from convert_frame(resampled_frame)
-
-        # Flush delayed samples retained by the resampler.
-        for resampled_frame in (resampler.resample(None) or []):
-            yield from convert_frame(resampled_frame)
-
-        if invalid_packets:
-            logger.warning(
-                "Audio decoding completed with %d skipped invalid packet(s): %s",
-                invalid_packets,
-                path,
-            )
-            if decoded_frame_count == 0:
-                raise RuntimeError(
-                    f"No audio frames could be decoded; {invalid_packets} invalid packet(s): {path}"
-                )
+            if cancel_event is None or not cancel_event.is_set():
+                final_block = take_pending_block()
+                if final_block is not None:
+                    yield final_block
+    finally:
+        # A partial block that was not transferred to the consumer is ours.
+        if pending_reservation is not None:
+            pending_reservation.release()
