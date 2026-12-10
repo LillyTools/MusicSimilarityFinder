@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -111,7 +112,10 @@ def load_settings() -> tuple[dict[str, Any], Path]:
         for key in ("max_percent", "max_seconds"):
             try:
                 value = float(settings["duration_filter"].get(key))
-                settings["duration_filter"][key] = max(0.0, value)
+                if not math.isfinite(value):
+                    raise ValueError("Non-finite duration filter")
+                limit = 100.0 if key == "max_percent" else 3600.0
+                settings["duration_filter"][key] = min(limit, max(0.0, value))
             except (TypeError, ValueError):
                 settings["duration_filter"][key] = DEFAULT_SETTINGS["duration_filter"][key]
         for key in ("recompute_when_size_changes", "recompute_when_mtime_changes", "use_file_hash"):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import math
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
@@ -16,7 +17,7 @@ def duration_matches(
         return False
     a = float(duration_a)
     b = float(duration_b)
-    if a < 0 or b < 0:
+    if not math.isfinite(a) or not math.isfinite(b) or a < 0 or b < 0:
         return False
 
     use_percent = bool(settings.get("use_percent", False))
@@ -48,7 +49,10 @@ def _largest_allowed_duration(
     bounds: list[float] = []
 
     if use_percent:
-        percent = max(0.0, float(settings.get("max_percent", 0.0)))
+        percent = float(settings.get("max_percent", 0.0))
+        if not math.isfinite(percent):
+            percent = 0.0
+        percent = min(100.0, max(0.0, percent))
         if percent >= 100.0:
             percent_bound = float("inf")
         else:
@@ -56,7 +60,10 @@ def _largest_allowed_duration(
         bounds.append(percent_bound)
 
     if use_seconds:
-        bounds.append(base + max(0.0, float(settings.get("max_seconds", 0.0))))
+        seconds = float(settings.get("max_seconds", 0.0))
+        if not math.isfinite(seconds):
+            seconds = 0.0
+        bounds.append(base + min(3600.0, max(0.0, seconds)))
 
     if not bounds:
         return float("inf")
@@ -80,7 +87,7 @@ def generate_candidate_pairs(
         if duration is None:
             continue
         value = float(duration)
-        if value < 0:
+        if not math.isfinite(value) or value < 0:
             continue
         stable_id = int(record.get("file_id", position))
         valid.append((value, stable_id, record))
