@@ -335,14 +335,40 @@ def extract_audio_fingerprint(
                         )
 
                         fft_started = perf_counter()
-                        if fft_backend is None:
-                            windowed = frame_batch * window
-                            spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
-                        else:
-                            spectra = fft_backend.magnitudes(frame_batch, window)
-                        _add_metric(metrics, "fft_seconds", perf_counter() - fft_started)
-                        _add_metric(metrics, "fft_calls", 1)
-                        _add_metric(metrics, "fft_frames", int(frame_batch_count))
+                        fft_succeeded = False
+                        try:
+                            if fft_backend is None:
+                                windowed = frame_batch * window
+                                spectra = np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
+                            else:
+                                spectra = fft_backend.magnitudes(frame_batch, window)
+                            fft_succeeded = True
+                        finally:
+                            fft_call_seconds = perf_counter() - fft_started
+                            _add_metric(metrics, "fft_call_seconds", fft_call_seconds)
+                            _add_metric(metrics, "fft_attempts", 1)
+                            if not fft_succeeded:
+                                _add_metric(metrics, "fft_failed_calls", 1)
+                            if fft_succeeded:
+                                _add_metric(metrics, "fft_seconds", fft_call_seconds)
+                                _add_metric(metrics, "fft_calls", 1)
+                                _add_metric(metrics, "fft_frames", int(frame_batch_count))
+                            last_call_stats = getattr(fft_backend, "last_call_stats", None)
+                            if callable(last_call_stats):
+                                backend_call = last_call_stats()
+                                _add_metric(
+                                    metrics,
+                                    "fft_lock_wait_seconds",
+                                    float(backend_call.get("lock_wait_seconds", 0.0)),
+                                )
+                                _add_metric(
+                                    metrics,
+                                    "fft_backend_service_seconds",
+                                    float(backend_call.get("service_seconds", 0.0)),
+                                )
+                                _add_metric(metrics, "fft_backend_attempts", 1)
+                                if not bool(backend_call.get("success", fft_succeeded)):
+                                    _add_metric(metrics, "fft_backend_failures", 1)
 
                         peak_started = perf_counter()
                         current_peaks = _frame_peaks_batch(
