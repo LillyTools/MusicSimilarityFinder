@@ -112,6 +112,37 @@ class AudioFingerprintTests(unittest.TestCase):
         self.assertGreater(same.similarity_score, 0.95)
         self.assertLess(different.similarity_score, same.similarity_score)
 
+
+    def test_shared_gpu_backend_can_be_injected_for_multiple_file_workers(self):
+        class FakeFftBackend:
+            calls = 0
+
+            def magnitudes(self, frame_batch, window):
+                self.calls += 1
+                windowed = np.asarray(frame_batch, dtype=np.float32) * window[None, :]
+                return np.abs(np.fft.rfft(windowed, axis=1)).astype(np.float32)
+
+        class TestBlock:
+            sample_rate = SAMPLE_RATE
+            reservation = None
+
+            def __init__(self, samples):
+                self.samples = samples
+
+            def release(self):
+                return None
+
+        backend = FakeFftBackend()
+        fingerprint = extract_audio_fingerprint(
+            [TestBlock(_musical_test_signal(seconds=1.5))],
+            sample_rate=SAMPLE_RATE,
+            hop_size=HOP_SIZE,
+            compute_device="opencl:0:0",
+            fft_backend_instance=backend,
+        )
+        self.assertGreater(backend.calls, 0)
+        self.assertGreater(fingerprint.frame_count, 0)
+
     def test_landmarks_are_independent_of_decoder_block_boundaries(self):
         samples = _musical_test_signal(seconds=7.0)
         large_blocks = _extract(samples, block_seconds=3.5)

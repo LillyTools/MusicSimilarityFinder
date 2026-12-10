@@ -151,6 +151,7 @@ def extract_audio_fingerprint(
     cancel_event: Event | None = None,
     compute_device: str = "cpu",
     gpu_memory_mb: int = 0,
+    fft_backend_instance: object | None = None,
 ) -> AudioFingerprint:
     """Extract landmarks incrementally from AudioBlock-like objects.
 
@@ -166,7 +167,9 @@ def extract_audio_fingerprint(
         raise ValueError("max_frequency_hz must be below the Nyquist frequency")
 
     window = np.hanning(fft_size).astype(np.float32)
-    if str(compute_device).startswith("cuda"):
+    if fft_backend_instance is not None:
+        fft_backend = fft_backend_instance
+    elif str(compute_device).startswith("cuda"):
         fft_backend = CudaFftBackend(
             str(compute_device),
             max_memory_mb=int(gpu_memory_mb),

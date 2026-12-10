@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import sys
+import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from unittest.mock import patch
 
 import numpy as np
@@ -97,6 +100,41 @@ class OpenClFftAdapterTests(unittest.TestCase):
 
         expected = np.abs(np.fft.rfft(samples * window[None, :], axis=1)).astype(np.float32)
         np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-5)
+
+
+    def test_shared_opencl_queue_serializes_concurrent_file_calls(self):
+        patcher, _ = self._install_fake_modules()
+        with patcher:
+            backend = OpenClFftBackend("opencl:0:0")
+            samples = np.arange(8 * 256, dtype=np.float32).reshape(8, 256)
+            window = np.hanning(256).astype(np.float32)
+            state_lock = Lock()
+            active_calls = 0
+            maximum_active_calls = 0
+
+            def slow_rfftn(source, ndim=None, norm=1, cl_queue=None):
+                nonlocal active_calls, maximum_active_calls
+                with state_lock:
+                    active_calls += 1
+                    maximum_active_calls = max(maximum_active_calls, active_calls)
+                try:
+                    time.sleep(0.01)
+                    return _FakeArray(np.fft.rfft(source.value, axis=1))
+                finally:
+                    with state_lock:
+                        active_calls -= 1
+
+            backend.rfftn = slow_rfftn
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                results = list(executor.map(
+                    lambda _index: backend.magnitudes(samples, window),
+                    range(4),
+                ))
+
+        self.assertEqual(maximum_active_calls, 1)
+        self.assertEqual(len(results), 4)
+        for result in results:
+            self.assertEqual(result.shape, (8, 129))
 
     def test_opencl_adapter_rejects_invalid_device_id(self):
         patcher, _ = self._install_fake_modules()

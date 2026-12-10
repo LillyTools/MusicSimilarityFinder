@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from music_similarity.analysis_worker import resolve_cpu_worker_count
+from music_similarity.analysis_worker import resolve_cpu_worker_count, resolve_gpu_worker_count
 
 
 class ParallelWorkerResolutionTests(unittest.TestCase):
@@ -51,6 +51,47 @@ class ParallelWorkerResolutionTests(unittest.TestCase):
         self.assertEqual(
             resolve_cpu_worker_count(
                 {"enabled": False, "cpu_workers": 16, "io_workers": 16},
+                4 * 1024 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            1,
+        )
+
+
+    def test_gpu_pipeline_uses_multiple_file_workers_but_caps_at_four(self):
+        self.assertEqual(
+            resolve_gpu_worker_count(
+                {"enabled": True, "cpu_workers": "auto", "io_workers": "auto"},
+                4 * 1024 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            4,
+        )
+
+    def test_gpu_pipeline_respects_manual_worker_limits(self):
+        self.assertEqual(
+            resolve_gpu_worker_count(
+                {"enabled": True, "cpu_workers": 8, "io_workers": 2},
+                4 * 1024 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            2,
+        )
+
+    def test_gpu_pipeline_respects_ram_budget(self):
+        self.assertEqual(
+            resolve_gpu_worker_count(
+                {"enabled": True, "cpu_workers": 8, "io_workers": 8},
+                512 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            2,
+        )
+
+    def test_gpu_pipeline_respects_disabled_parallel_processing(self):
+        self.assertEqual(
+            resolve_gpu_worker_count(
+                {"enabled": False, "cpu_workers": 8, "io_workers": 8},
                 4 * 1024 * 1024 * 1024,
                 cpu_count=16,
             ),

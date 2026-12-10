@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -191,6 +192,7 @@ class CudaFftBackend:
             ) from exc
         self.torch = torch
         self.device = str(device)
+        self._execution_lock = Lock()
         try:
             if not torch.cuda.is_available():
                 raise RuntimeError("torch.cuda.is_available() returned false")
@@ -225,23 +227,24 @@ class CudaFftBackend:
             ) from exc
 
     def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
-        try:
-            frames = np.ascontiguousarray(frame_batch, dtype=np.float32)
-            window_tensor = self.torch.as_tensor(
-                np.asarray(window, dtype=np.float32),
-                dtype=self.torch.float32,
-                device=self.torch_device,
-            )
-            tensor = self.torch.from_numpy(frames).to(
-                device=self.torch_device,
-                dtype=self.torch.float32,
-            )
-            result = self.torch.abs(self.torch.fft.rfft(tensor * window_tensor, dim=1))
-            return result.to(device="cpu").numpy()
-        except Exception as exc:
-            raise ComputeBackendError(
-                f"GPU FFT failed on {self.device}: {exc}"
-            ) from exc
+        with self._execution_lock:
+            try:
+                frames = np.ascontiguousarray(frame_batch, dtype=np.float32)
+                window_tensor = self.torch.as_tensor(
+                    np.asarray(window, dtype=np.float32),
+                    dtype=self.torch.float32,
+                    device=self.torch_device,
+                )
+                tensor = self.torch.from_numpy(frames).to(
+                    device=self.torch_device,
+                    dtype=self.torch.float32,
+                )
+                result = self.torch.abs(self.torch.fft.rfft(tensor * window_tensor, dim=1))
+                return result.to(device="cpu").numpy()
+            except Exception as exc:
+                raise ComputeBackendError(
+                    f"GPU FFT failed on {self.device}: {exc}"
+                ) from exc
 
 
 class OpenClFftBackend:
@@ -259,6 +262,7 @@ class OpenClFftBackend:
         self.cl_array = cl_array
         self.rfftn = rfftn
         self.device_id = str(device)
+        self._execution_lock = Lock()
         try:
             parts = self.device_id.split(":")
             if len(parts) != 3 or parts[0] != "opencl":
@@ -285,23 +289,26 @@ class OpenClFftBackend:
             ) from exc
 
     def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
-        try:
-            frames = np.ascontiguousarray(
-                np.asarray(frame_batch, dtype=np.float32)
-                * np.asarray(window, dtype=np.float32)[None, :],
-                dtype=np.float32,
-            )
-            device_frames = self.cl_array.to_device(self.queue, frames)
-            transformed = self.rfftn(
-                device_frames,
-                ndim=1,
-                norm=1,
-                cl_queue=self.queue,
-            )
-            self.queue.finish()
-            spectrum = transformed.get(queue=self.queue)
-            return np.abs(spectrum).astype(np.float32, copy=False)
-        except Exception as exc:
-            raise ComputeBackendError(
-                f"OpenCL FFT failed on {self.device_id}: {exc}"
-            ) from exc
+        # PyOpenCL command queues and VkFFT plans are shared by file threads.
+        # Keep host/device transfers and execution ordered on this one queue.
+        with self._execution_lock:
+            try:
+                frames = np.ascontiguousarray(
+                    np.asarray(frame_batch, dtype=np.float32)
+                    * np.asarray(window, dtype=np.float32)[None, :],
+                    dtype=np.float32,
+                )
+                device_frames = self.cl_array.to_device(self.queue, frames)
+                transformed = self.rfftn(
+                    device_frames,
+                    ndim=1,
+                    norm=1,
+                    cl_queue=self.queue,
+                )
+                self.queue.finish()
+                spectrum = transformed.get(queue=self.queue)
+                return np.abs(spectrum).astype(np.float32, copy=False)
+            except Exception as exc:
+                raise ComputeBackendError(
+                    f"OpenCL FFT failed on {self.device_id}: {exc}"
+                ) from exc

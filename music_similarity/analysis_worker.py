@@ -22,7 +22,12 @@ from .audio_fingerprint import (
     extract_audio_fingerprint,
 )
 from .database import AudioIndexStore
-from .compute_backend import ComputeBackendError, resolve_compute_device
+from .compute_backend import (
+    CudaFftBackend,
+    OpenClFftBackend,
+    ComputeBackendError,
+    resolve_compute_device,
+)
 from .memory_budget import MemoryBudget
 from .review_export import export_reviewed_comparisons
 
@@ -31,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _DECODE_QUEUE_BLOCKS = 2
 _AUTO_CPU_WORKER_LIMIT = 8
+_AUTO_GPU_FILE_WORKER_LIMIT = 4
 _MIN_RAM_PER_WORKER_BYTES = 256 * 1024 * 1024
 _PROCESS_CANCEL_EVENT = None
 _COMPARISON_STORE: AudioIndexStore | None = None
@@ -84,6 +90,26 @@ def resolve_cpu_worker_count(
     return max(1, min(available, cpu_requested, io_requested, ram_limit))
 
 
+def resolve_gpu_worker_count(
+    parallel_settings: dict[str, Any],
+    memory_budget_bytes: int,
+    *,
+    cpu_count: int | None = None,
+) -> int:
+    """Resolve bounded per-file concurrency for a single shared GPU backend.
+
+    GPU mode uses threads rather than spawned processes so all files share one
+    accelerator context/queue. Existing CPU/I/O limits and the RAM budget still
+    apply, with a conservative four-file ceiling for overlapping decode/CPU work.
+    """
+    base_count = resolve_cpu_worker_count(
+        parallel_settings,
+        memory_budget_bytes,
+        cpu_count=cpu_count,
+    )
+    return max(1, min(base_count, _AUTO_GPU_FILE_WORKER_LIMIT))
+
+
 def _initialize_fingerprint_process(cancel_event) -> None:
     """Install the shared cancellation event in a spawned analysis process."""
     global _PROCESS_CANCEL_EVENT
@@ -98,6 +124,7 @@ def _fingerprint_file_task(
     compute_device: str = "cpu",
     gpu_memory_mb: int = 0,
     allow_cpu_fallback: bool = True,
+    fft_backend_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Decode and fingerprint one file in an isolated worker process/thread."""
     event = cancel_event if cancel_event is not None else _PROCESS_CANCEL_EVENT
@@ -123,6 +150,9 @@ def _fingerprint_file_task(
             cancel_event=event,
             compute_device=device,
             gpu_memory_mb=gpu_memory_mb,
+            fft_backend_instance=(
+                fft_backend_instance if str(device) == str(compute_device) else None
+            ),
         )
 
     try:
@@ -480,25 +510,67 @@ class FingerprintComparisonWorker(QThread):
             compute_device = resolve_compute_device(self.compute_settings)
             gpu_memory_mb = int(self.compute_settings.get("max_vram_mb", 0) or 0)
             allow_cpu_fallback = bool(self.compute_settings.get("allow_cpu_fallback", True))
-            worker_count = 1 if compute_device != "cpu" else resolve_cpu_worker_count(
-                self.parallel_settings,
-                budget.limit_bytes,
-            )
+            shared_fft_backend = None
+            if compute_device != "cpu" and files:
+                try:
+                    if str(compute_device).startswith("cuda:"):
+                        shared_fft_backend = CudaFftBackend(
+                            compute_device,
+                            max_memory_mb=gpu_memory_mb,
+                        )
+                    elif str(compute_device).startswith("opencl:"):
+                        shared_fft_backend = OpenClFftBackend(
+                            compute_device,
+                            max_memory_mb=gpu_memory_mb,
+                        )
+                    else:
+                        raise ComputeBackendError(
+                            f"Unsupported GPU device identifier: {compute_device}"
+                        )
+                except ComputeBackendError as exc:
+                    if not allow_cpu_fallback:
+                        raise
+                    logger.warning(
+                        "GPU backend initialization failed; using CPU for this scan: %s",
+                        exc,
+                    )
+                    compute_device = "cpu"
+
+            if compute_device == "cpu":
+                worker_count = resolve_cpu_worker_count(
+                    self.parallel_settings,
+                    budget.limit_bytes,
+                )
+            else:
+                worker_count = resolve_gpu_worker_count(
+                    self.parallel_settings,
+                    budget.limit_bytes,
+                )
+            worker_count = min(worker_count, max(1, len(files)))
             summary["compute_device"] = compute_device
+            summary["fingerprint_workers"] = worker_count
+            summary["gpu_workers"] = worker_count if compute_device != "cpu" else 0
             per_worker_budget = max(1, budget.limit_bytes // worker_count)
-            summary["cpu_workers"] = worker_count
+            summary["cpu_workers"] = worker_count if compute_device == "cpu" else 0
             logger.info("Fingerprint compute device: %s", compute_device)
             logger.info(
-                "Fingerprint extraction workers: %d process(es), %.1f MiB RAM budget per worker",
+                "Fingerprint extraction workers: %d worker(s), %.1f MiB RAM budget per worker",
                 worker_count,
                 per_worker_budget / (1024 * 1024),
             )
+            if shared_fft_backend is not None:
+                logger.info(
+                    "GPU backend initialized once and shared by %d file worker(s); "
+                    "FFT submissions are serialized while decoding and CPU landmark work overlap",
+                    worker_count,
+                )
             self.progress.emit("workers", worker_count, worker_count)
 
             if files:
-                # Use spawned processes for CPU-bound Python peak/landmark work.
-                # A single worker stays in this QThread to avoid process startup.
-                if worker_count > 1:
+                # CPU-bound Python landmark work uses spawned processes. GPU
+                # tasks use threads and a single shared backend/context/queue.
+                use_process_pool = compute_device == "cpu" and worker_count > 1
+                if use_process_pool:
                     process_context = mp.get_context("spawn")
                     process_cancel_event = process_context.Event()
                     self._process_cancel_event = process_cancel_event
@@ -508,13 +580,12 @@ class FingerprintComparisonWorker(QThread):
                         initializer=_initialize_fingerprint_process,
                         initargs=(process_cancel_event,),
                     )
-                    task_cancel_event = None
                 else:
                     executor = ThreadPoolExecutor(
-                        max_workers=1,
+                        max_workers=worker_count,
                         thread_name_prefix="fingerprint-file",
                     )
-                    task_cancel_event = self._cancelled
+                task_cancel_event = None if use_process_pool else self._cancelled
 
                 pending = {}
                 next_file_index = 0
@@ -529,28 +600,17 @@ class FingerprintComparisonWorker(QThread):
                             if not self._checkpoint():
                                 break
                             record = dict(files[next_file_index])
-                            if worker_count == 1:
-                                future = executor.submit(
-                                    _fingerprint_file_task,
-                                    record,
-                                    block_seconds,
-                                    per_worker_budget,
-                                    task_cancel_event,
-                                    compute_device,
-                                    gpu_memory_mb,
-                                    allow_cpu_fallback,
-                                )
-                            else:
-                                future = executor.submit(
-                                    _fingerprint_file_task,
-                                    record,
-                                    block_seconds,
-                                    per_worker_budget,
-                                    None,
-                                    compute_device,
-                                    gpu_memory_mb,
-                                    allow_cpu_fallback,
-                                )
+                            future = executor.submit(
+                                _fingerprint_file_task,
+                                record,
+                                block_seconds,
+                                per_worker_budget,
+                                task_cancel_event,
+                                compute_device,
+                                gpu_memory_mb,
+                                allow_cpu_fallback,
+                                None if use_process_pool else shared_fft_backend,
+                            )
                             pending[future] = record
                             next_file_index += 1
 
@@ -595,7 +655,7 @@ class FingerprintComparisonWorker(QThread):
                                 fingerprint = outcome["fingerprint"]
                                 actual_device = str(outcome.get("compute_device", compute_device))
                                 if actual_device != compute_device:
-                                    logger.warning("File %s used CPU fallback after CUDA failure", record["path"])
+                                    logger.warning("File %s used CPU fallback after GPU failure", record["path"])
                                 store.save_fingerprint(
                                     file_id=int(record["file_id"]),
                                     file_revision=int(record["file_revision"]),
@@ -624,6 +684,8 @@ class FingerprintComparisonWorker(QThread):
                         cancel_futures=self._cancelled.is_set(),
                     )
                     self._process_cancel_event = None
+                    # Release the selected GPU context before CPU pair comparison.
+                    shared_fft_backend = None
 
                 if self._cancelled.is_set():
                     summary["cancelled"] = True
