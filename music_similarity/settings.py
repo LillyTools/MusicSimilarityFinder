@@ -1,0 +1,132 @@
+"""Persistent application settings.
+
+Settings live in the current user's application-data directory, not in the
+repository folder. Writes use an atomic replace to avoid corrupt JSON files.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "schema_version": 1,
+    "folders": [],
+    "scan": {
+        "include_subfolders": True,
+        "include_symlinks": False,
+    },
+    "cache": {
+        "recompute_when_size_changes": True,
+        "recompute_when_mtime_changes": True,
+        "use_file_hash": False,
+        "force_full_reanalysis": False,
+    },
+    "duration_filter": {
+        "use_percent": True,
+        "max_percent": 2.0,
+        "use_seconds": True,
+        "max_seconds": 5.0,
+        "combine": "AND",
+    },
+    "parallel": {
+        "enabled": True,
+        "cpu_workers": "auto",
+        "io_workers": "auto",
+    },
+    "memory": {
+        "mode": "auto",
+        "max_ram_mb": 4096,
+        "audio_block_seconds": 10.0,
+    },
+    "compute": {
+        "mode": "auto",
+        "selected_devices": [],
+        "allow_cpu_fallback": True,
+    },
+    "ui": {
+        "window_width": 1280,
+        "window_height": 820,
+        "last_tab": 0,
+    },
+}
+
+
+def get_data_directory() -> Path:
+    """Return a per-user writable data directory."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Local"
+    elif os.environ.get("XDG_DATA_HOME"):
+        root = Path(os.environ["XDG_DATA_HOME"])
+    else:
+        root = Path.home() / ".local" / "share"
+    directory = root / "LillyTools" / "MusicSimilarityFinder"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _merge_defaults(default: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(default)
+    for key, value in saved.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+            merged[key] = _merge_defaults(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_settings() -> tuple[dict[str, Any], Path]:
+    settings_path = get_data_directory() / "settings.json"
+    if not settings_path.exists():
+        return copy.deepcopy(DEFAULT_SETTINGS), settings_path
+
+    try:
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("Settings root must be a JSON object.")
+        settings = _merge_defaults(DEFAULT_SETTINGS, saved)
+        settings["schema_version"] = DEFAULT_SETTINGS["schema_version"]
+        if not isinstance(settings.get("folders"), list):
+            settings["folders"] = []
+        settings["folders"] = [
+            str(item) for item in settings["folders"]
+            if isinstance(item, (str, os.PathLike)) and str(item).strip()
+        ]
+        return settings, settings_path
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        backup = settings_path.with_suffix(".json.broken")
+        try:
+            settings_path.replace(backup)
+        except OSError:
+            pass
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["_load_warning"] = f"설정 파일을 읽지 못해 기본값으로 시작합니다: {exc}"
+        return settings, settings_path
+
+
+def save_settings(settings: dict[str, Any], settings_path: Path) -> None:
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = copy.deepcopy(settings)
+    payload["schema_version"] = DEFAULT_SETTINGS["schema_version"]
+
+    fd, temporary_name = tempfile.mkstemp(
+        prefix="settings_", suffix=".tmp", dir=str(settings_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, settings_path)
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except OSError:
+            pass
+        raise

@@ -614,3 +614,74 @@ RAM과 VRAM은 별도의 예산으로 관리한다.
 
 **결론:** AudioDuplicateFinder는 Chroma/CQT, nnAudio GPU 계산, 부분 구간 탐색, 지문 시각화의 프로토타입 참고 자료다. 대규모 파일 관리, 스트리밍·스케줄러·멀티 GPU·캐시 구조는 새로 설계한다.
 
+
+
+## 16. 현재 구현 상태 및 실행
+
+### 실행 방법 (Windows)
+
+저장소 루트의 run.bat을 더블클릭한다.
+
+- Python 3.11 이상이 필요하다.
+- run.bat은 Python Launcher 또는 PATH의 Python을 찾아 .venv 가상환경을 만든다.
+- requirements.txt에 적힌 라이브러리를 자동 설치/확인한다.
+- 그 다음 app.py를 실행한다.
+- 최초 실행 시 인터넷 연결이 필요하다.
+- 앱 설정은 저장소가 아닌 사용자 데이터 폴더에 저장한다. Windows에서는 기본적으로 %LOCALAPPDATA% 아래의 LillyTools/MusicSimilarityFinder 폴더를 사용한다.
+
+수동 실행이 필요하면 다음 명령을 사용한다.
+
+~~~bat
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe app.py
+~~~
+
+### 구현 완료
+
+- run.bat 기반 가상환경 생성 및 라이브러리 자동 설치
+- PySide6 데스크톱 메인 창
+- Similarity 스타일의 Folders / Results: Audio / Analysis 탭
+- 폴더 탐색 트리와 여러 검색 폴더 목록
+- 검색 폴더 저장 및 재실행 후 복원
+- 하위 폴더 검색 옵션
+- 심볼릭 링크 포함 옵션 및 순환/중복 대상 방지
+- 백그라운드 폴더 검색, 일시정지, 재개, 중지
+- 발견한 오디오 파일 목록 표시
+- 사용자 데이터 폴더에 JSON 설정 원자적 저장
+
+### 아직 구현되지 않은 기능
+
+현재는 프로젝트의 첫 실행 가능한 기반 단계다. 아래 기능은 UI/설정 구조만 일부 준비되어 있으며 실제 분석 엔진은 아직 연결되지 않았다.
+
+- 오디오 디코딩 및 재생시간 추출
+- RAM 예산에 따른 스트리밍 오디오 디코딩
+- 오디오 지문 추출 및 정확도 검증
+- 재생시간 후보 필터의 실제 비교 적용
+- A-B/B-A 중복 방지 비교 작업 큐 및 SQLite 비교 캐시
+- 오디오 유사본 그룹 생성
+- 오디오 지문/스펙트로그램 비교 패널과 A/B 재생
+- 실제 멀티스레드/멀티프로세스 분석
+- GPU 검색, 선택, 가속 및 멀티 GPU 작업 분배
+
+설정 화면의 분석 캐시/재생시간/병렬 처리/RAM 옵션은 다음 분석 엔진 단계에서 연결할 항목이다. 현재 폴더 검색 자체는 백그라운드 QThread에서 동작하며, 해당 고급 옵션이 오디오 분석을 가속한다고 표시하지 않는다.
+
+### 현재 실행 파일 구조
+
+~~~text
+MusicSimilarityFinder/
+├─ app.py
+├─ run.bat
+├─ requirements.txt
+├─ music_similarity/
+│  ├─ __init__.py
+│  ├─ settings.py
+│  ├─ logging_setup.py
+│  ├─ models.py
+│  ├─ scanner.py
+│  ├─ settings_dialog.py
+│  └─ main_window.py
+├─ README.md
+└─ AI_WORK_GUIDE.md
+~~~
+

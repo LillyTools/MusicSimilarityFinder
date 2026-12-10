@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.Python
+.venv/
+venv/
+env/
+
+# Local settings and generated data
+.settings/
+data/
+logs/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# IDE
+.vscode/
+.idea/

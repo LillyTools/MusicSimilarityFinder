@@ -1,0 +1,3 @@
+# Minimal dependencies for the first runnable desktop foundation.
+# Audio fingerprinting / GPU packages will be selected after CPU algorithm validation.
+PySide6>=6.8,<7
