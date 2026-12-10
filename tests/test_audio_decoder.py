@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import wave
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +60,11 @@ class AudioDecoderTests(unittest.TestCase):
                 with block:
                     self.assertGreater(block.samples.nbytes, 0)
             self.assertEqual(budget.reserved_bytes, 0)
+
+    def test_missing_pyav_gives_an_actionable_install_hint(self):
+        with patch.dict("sys.modules", {"av": None}):
+            with self.assertRaisesRegex(RuntimeError, "update.bat"):
+                next(iter_audio_blocks("not-opened.wav"))
 
     def test_rejects_invalid_block_size(self):
         with self.assertRaises(ValueError):

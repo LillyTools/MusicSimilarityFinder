@@ -10,7 +10,6 @@ from pathlib import Path
 from threading import Event
 from typing import Iterator
 
-import av
 import numpy as np
 
 from .memory_budget import MemoryBudget, MemoryReservation
@@ -65,6 +64,14 @@ def iter_audio_blocks(
         raise ValueError("sample_rate must be positive")
     if not np.isfinite(block_seconds) or block_seconds <= 0:
         raise ValueError("block_seconds must be a positive finite number")
+
+    try:
+        import av
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyAV is not installed in this environment. Run update.bat "
+            "from the project folder, then restart Music Similarity Finder."
+        ) from exc
 
     max_samples = max(1, int(round(sample_rate * block_seconds)))
     block_index = 0

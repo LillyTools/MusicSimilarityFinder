@@ -1029,3 +1029,12 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - `AudioIndexStore.iter_reviewed_comparison_results()` streams rows with SQLite `fetchmany()`; the exporter does not materialize the full dataset in memory. CSV uses UTF-8 with BOM for spreadsheet compatibility.
 - Columns: `comparison_id`, `path_a`, `path_b`, `review_status`, `reviewed_at`, `review_note`, `experimental_similarity_score`, `coverage_a`, `coverage_b`, `matched_landmarks`, `alignment_offset_seconds`, `fingerprint_version`.
 - Keep human review labels separate from experimental similarity scores. Never use the current score as a confirmed same-recording verdict or trigger automatic deletion/grouping from this export.
+
+
+
+## 27. Application icon and missing PyAV recovery
+
+- The Windows multi-resolution icon is stored at `assets/music-similarity-finder.ico`. Set it on both QApplication and the main window so the title bar/taskbar use the project icon.
+- PyAV (`av`) remains a required package in `requirements.txt`, but do not import it at module import time. Import it inside the actual audio decoding function so a missing optional runtime installation does not prevent the folder scanner and UI from starting.
+- When PyAV is missing, show a localized startup warning and raise an actionable decoder error directing the user to run `update.bat`. Keep `run.bat` as a pure application launcher; never install packages from it.
+- Keep a regression test that blocks the `av` import and verifies the decoder reports the recovery command.
