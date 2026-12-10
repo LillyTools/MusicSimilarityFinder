@@ -192,6 +192,8 @@ class AudioFingerprintTests(unittest.TestCase):
         self.assertEqual(metrics["peak_frames"], fingerprint.frame_count)
         self.assertEqual(metrics["final_landmarks"], fingerprint.landmark_count)
         self.assertGreater(metrics["fft_calls"], 0)
+        self.assertEqual(metrics["fft_attempts"], metrics["fft_calls"])
+        self.assertEqual(metrics["fft_failed_calls"], 0)
         self.assertGreater(metrics["input_blocks"], 1)
         for key in (
             "setup_seconds",
@@ -199,6 +201,7 @@ class AudioFingerprintTests(unittest.TestCase):
             "buffer_prepare_seconds",
             "batch_prepare_seconds",
             "fft_seconds",
+            "fft_call_seconds",
             "peak_extraction_seconds",
             "landmark_build_seconds",
             "finalize_seconds",
