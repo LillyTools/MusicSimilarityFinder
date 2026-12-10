@@ -426,6 +426,7 @@ class AudioIndexStore:
                         in pending
                     ],
                 )
+                inserted += connection.total_changes - before
                 # A previous interrupted run may already have left a pending
                 # reservation under another filter version. Once this pair is
                 # known to be cached, retire the matching stale reservation too.
@@ -457,7 +458,6 @@ class AudioIndexStore:
                         in pending
                     ],
                 )
-            inserted += connection.total_changes - before
             pending.clear()
 
         try:
