@@ -8,6 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolE
 from collections import OrderedDict
 from pathlib import Path
 from threading import Condition, Event, Thread
+from time import perf_counter
 from typing import Any, Iterator
 
 from PySide6.QtCore import QThread, Signal
@@ -128,6 +129,117 @@ def resolve_gpu_worker_count(
         )
     ram_limit = max(1, int(memory_budget_bytes) // _MIN_RAM_PER_WORKER_BYTES)
     return max(1, min(available, gpu_requested, io_requested, ram_limit))
+
+
+class AdaptiveGpuWorkerController:
+    """Tune GPU file concurrency from observed fingerprint throughput.
+
+    Each successful task contributes its extracted frame count divided by its
+    wall time. The mean per-file rate multiplied by the active concurrency is
+    used as a conservative throughput estimate. Worker count changes affect
+    only future submissions; already-running file tasks are never interrupted.
+    """
+
+    def __init__(self, max_workers: int, *, sample_size: int = 4) -> None:
+        self.max_workers = max(1, int(max_workers))
+        self.target_workers = 1
+        self.sample_size = max(2, int(sample_size))
+        self.best_workers = 1
+        self.best_throughput: float | None = None
+        self.last_throughput = 0.0
+        self._samples: list[float] = []
+        self._stable_windows = 0
+        self._slow_windows = 0
+        self._cooldown_windows = 0
+
+    def observe(
+        self,
+        frame_count: int,
+        elapsed_seconds: float,
+        *,
+        submitted_workers: int | None = None,
+    ) -> int | None:
+        """Record one completed GPU task and return a changed concurrency."""
+        if submitted_workers is not None and int(submitted_workers) != self.target_workers:
+            # Ignore completions from tasks submitted before the last adjustment.
+            return None
+        elapsed = float(elapsed_seconds)
+        frames = int(frame_count)
+        if frames <= 0 or elapsed <= 0 or self.max_workers <= 1:
+            return None
+
+        self._samples.append(frames / elapsed)
+        required_samples = min(
+            self.sample_size,
+            max(2, self.target_workers * 2),
+        )
+        if len(self._samples) < required_samples:
+            return None
+
+        measured = (
+            sum(self._samples) / len(self._samples)
+        ) * self.target_workers
+        self._samples.clear()
+        self.last_throughput = measured
+        previous_target = self.target_workers
+
+        if self.best_throughput is None:
+            self.best_throughput = measured
+            self.best_workers = self.target_workers
+            self._stable_windows = 0
+            if self.target_workers < self.max_workers:
+                self.target_workers += 1
+        elif self.target_workers > self.best_workers:
+            # We are testing one more worker than the best known setting.
+            if measured >= self.best_throughput * 1.03:
+                self.best_throughput = measured
+                self.best_workers = self.target_workers
+                self._stable_windows = 0
+                if self.target_workers < self.max_workers:
+                    self.target_workers += 1
+            else:
+                # A higher concurrency did not produce a meaningful gain.
+                self.target_workers = self.best_workers
+                self._stable_windows = 0
+                self._slow_windows = 0
+                self._cooldown_windows = 3
+        else:
+            # We are at the best known setting. Detect sustained throughput
+            # loss (for example, when CPU/RAM is busy with other applications).
+            if measured < self.best_throughput * 0.82:
+                self._slow_windows += 1
+                self._stable_windows = 0
+            else:
+                self._slow_windows = 0
+                self._stable_windows += 1
+                # Follow slow workload changes without reacting to one noisy
+                # measurement.
+                self.best_throughput = (
+                    self.best_throughput * 0.75 + measured * 0.25
+                )
+
+            if self._slow_windows >= 2 and self.target_workers > 1:
+                self.target_workers -= 1
+                self.best_workers = self.target_workers
+                self.best_throughput = measured
+                self._slow_windows = 0
+                self._stable_windows = 0
+                self._cooldown_windows = 3
+            elif self._cooldown_windows > 0:
+                self._cooldown_windows -= 1
+            elif (
+                self._stable_windows >= 4
+                and self.target_workers < self.max_workers
+            ):
+                # Re-test one additional worker periodically; system load can
+                # change while a long scan is running.
+                self.target_workers += 1
+                self._stable_windows = 0
+
+        if self.target_workers != previous_target:
+            self._samples.clear()
+            return self.target_workers
+        return None
 
 
 class GpuDeviceScheduler:
@@ -632,28 +744,48 @@ class FingerprintComparisonWorker(QThread):
             compute_device = ",".join(active_gpu_devices) if using_gpu else "cpu"
 
             if using_gpu:
-                worker_count = resolve_gpu_worker_count(
+                worker_limit = resolve_gpu_worker_count(
                     self.parallel_settings,
                     budget.limit_bytes,
                 )
             else:
-                worker_count = resolve_cpu_worker_count(
+                worker_limit = resolve_cpu_worker_count(
                     self.parallel_settings,
                     budget.limit_bytes,
                 )
-            worker_count = min(worker_count, max(1, len(files)))
+            worker_limit = min(worker_limit, max(1, len(files)))
+            worker_controller = (
+                AdaptiveGpuWorkerController(worker_limit)
+                if using_gpu and worker_limit > 1
+                else None
+            )
+            worker_count = (
+                worker_controller.target_workers
+                if worker_controller is not None
+                else worker_limit
+            )
             summary["compute_device"] = compute_device
             summary["compute_devices"] = active_gpu_devices
             summary["fingerprint_workers"] = worker_count
             summary["gpu_workers"] = worker_count if using_gpu else 0
-            per_worker_budget = max(1, budget.limit_bytes // worker_count)
+            summary["gpu_workers_peak"] = worker_count if using_gpu else 0
+            summary["gpu_workers_limit"] = worker_limit if using_gpu else 0
+            # Divide by the maximum possible concurrency, not the initial
+            # adaptive target, so raising workers cannot exceed the RAM plan.
+            per_worker_budget = max(1, budget.limit_bytes // worker_limit)
             summary["cpu_workers"] = worker_count if not using_gpu else 0
             logger.info("Fingerprint compute devices: %s", compute_device)
             logger.info(
-                "Fingerprint extraction workers: %d worker(s), %.1f MiB RAM budget per worker",
+                "Fingerprint extraction workers: %d active / %d maximum, %.1f MiB RAM budget per maximum worker",
                 worker_count,
+                worker_limit,
                 per_worker_budget / (1024 * 1024),
             )
+            if worker_controller is not None:
+                logger.info(
+                    "Adaptive GPU concurrency enabled: starts at 1 and tunes between 1 and %d workers using measured fingerprint throughput",
+                    worker_limit,
+                )
             for device_id, backend in gpu_backends.items():
                 logger.info(
                     "GPU worker target: %s (%s)",
@@ -667,7 +799,7 @@ class FingerprintComparisonWorker(QThread):
                     "across devices, with each device's FFT operations serialized independently",
                     len(gpu_backends),
                 )
-            self.progress.emit("workers", worker_count, worker_count)
+            self.progress.emit("workers", worker_count, worker_limit)
 
             if files:
                 # CPU-bound Python landmark work uses spawned processes.
@@ -685,7 +817,7 @@ class FingerprintComparisonWorker(QThread):
                     )
                 else:
                     executor = ThreadPoolExecutor(
-                        max_workers=worker_count,
+                        max_workers=worker_limit,
                         thread_name_prefix="fingerprint-file",
                     )
                 task_cancel_event = None if use_process_pool else self._cancelled
@@ -707,7 +839,11 @@ class FingerprintComparisonWorker(QThread):
                     while next_file_index < len(files) or pending:
                         while (
                             next_file_index < len(files)
-                            and len(pending) < worker_count
+                            and len(pending) < (
+                                worker_controller.target_workers
+                                if worker_controller is not None
+                                else worker_count
+                            )
                             and not self._cancelled.is_set()
                         ):
                             if not self._checkpoint():
@@ -718,6 +854,12 @@ class FingerprintComparisonWorker(QThread):
                             if using_gpu:
                                 task_device = gpu_scheduler.acquire()
                                 task_backend = gpu_backends[task_device]
+                            submitted_at = perf_counter()
+                            submitted_workers = (
+                                worker_controller.target_workers
+                                if worker_controller is not None
+                                else worker_count
+                            )
                             future = executor.submit(
                                 _fingerprint_file_task,
                                 record,
@@ -729,7 +871,12 @@ class FingerprintComparisonWorker(QThread):
                                 allow_cpu_fallback,
                                 task_backend,
                             )
-                            pending[future] = (record, task_device)
+                            pending[future] = (
+                                record,
+                                task_device,
+                                submitted_at,
+                                submitted_workers,
+                            )
                             next_file_index += 1
 
                         if not pending:
@@ -746,7 +893,7 @@ class FingerprintComparisonWorker(QThread):
                             return_when=FIRST_COMPLETED,
                         )
                         for future in done:
-                            record, task_device = pending.pop(future)
+                            record, task_device, submitted_at, submitted_workers = pending.pop(future)
                             if using_gpu:
                                 gpu_scheduler.release(task_device)
                             completed_files += 1
@@ -776,6 +923,33 @@ class FingerprintComparisonWorker(QThread):
                                 actual_device = str(outcome.get("compute_device", compute_device))
                                 if actual_device != task_device:
                                     logger.warning("File %s used CPU fallback after GPU failure", record["path"])
+                                elif worker_controller is not None:
+                                    previous_target = worker_controller.target_workers
+                                    adjusted_target = worker_controller.observe(
+                                        fingerprint.frame_count,
+                                        max(1e-6, perf_counter() - submitted_at),
+                                        submitted_workers=submitted_workers,
+                                    )
+                                    if adjusted_target is not None:
+                                        worker_count = adjusted_target
+                                        summary["fingerprint_workers"] = adjusted_target
+                                        summary["gpu_workers"] = adjusted_target
+                                        summary["gpu_workers_peak"] = max(
+                                            int(summary["gpu_workers_peak"]),
+                                            adjusted_target,
+                                        )
+                                        logger.info(
+                                            "Adaptive GPU concurrency: %d -> %d workers (limit %d, estimated throughput %.1f frames/s)",
+                                            previous_target,
+                                            adjusted_target,
+                                            worker_limit,
+                                            worker_controller.last_throughput,
+                                        )
+                                        self.progress.emit(
+                                            "workers",
+                                            adjusted_target,
+                                            worker_limit,
+                                        )
                                 store.save_fingerprint(
                                     file_id=int(record["file_id"]),
                                     file_revision=int(record["file_revision"]),
