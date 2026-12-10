@@ -240,6 +240,10 @@ class AudioIndexStoreTests(unittest.TestCase):
             self.assertEqual(store.count_comparison_results(), 1)
             results = store.list_comparison_results()
             self.assertEqual(results[0]["name_low"], "a.wav")
+            self.assertEqual(results[0]["file_id_low"], ids[0])
+            self.assertEqual(results[0]["file_id_high"], ids[1])
+            self.assertIn("file_revision_low", results[0])
+            self.assertIn("file_revision_high", results[0])
             self.assertAlmostEqual(results[0]["similarity_score"], 0.8)
 
     def test_candidate_reservations_change_when_fingerprint_version_changes(self):

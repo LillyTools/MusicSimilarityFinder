@@ -698,6 +698,8 @@ class AudioIndexStore:
                     r.comparison_id, r.similarity_score,
                     r.coverage_low, r.coverage_high,
                     r.matched_landmarks, r.alignment_offset_seconds,
+                    r.file_id_low, r.file_id_high,
+                    r.file_revision_low, r.file_revision_high,
                     r.fingerprint_version,
                     low.name AS name_low, low.path AS path_low,
                     high.name AS name_high, high.path AS path_high

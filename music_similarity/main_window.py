@@ -16,12 +16,17 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import resolve_language, tr
-from .analysis_worker import CandidateQueueWorker, FingerprintComparisonWorker
+from .analysis_worker import (
+    CandidateQueueWorker,
+    FingerprintComparisonWorker,
+    FingerprintPreviewWorker,
+)
 from .database import AudioIndexStore
 from .models import AudioFilesModel, ComparisonResultsModel
 from .scanner import ScanWorker
 from .settings import save_settings
 from .settings_dialog import SettingsDialog
+from .fingerprint_visualization import FingerprintPlotWidget
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +130,9 @@ class MainWindow(QMainWindow):
         self.audio_output = None
         self._playback_is_seeking = False
         self._current_playback_side: str | None = None
+        self.fingerprint_preview_worker: FingerprintPreviewWorker | None = None
+        self._pending_fingerprint_preview: dict | None = None
+        self._selected_comparison_id: int | None = None
         self._candidate_queue_result: tuple[int, int, bool] | None = None
         self.language = resolve_language(settings.get("ui", {}).get("language", "auto"))
         self.worker: ScanWorker | None = None
@@ -421,6 +429,14 @@ class MainWindow(QMainWindow):
         playback_seek_row.addWidget(self.playback_time_label)
         playback_layout.addLayout(playback_seek_row)
         layout.addWidget(playback_group)
+
+        self.fingerprint_plot_title = QLabel()
+        layout.addWidget(self.fingerprint_plot_title)
+        self.fingerprint_plot = FingerprintPlotWidget()
+        self.fingerprint_plot.setMinimumHeight(220)
+        self.fingerprint_plot.setMaximumHeight(380)
+        self.fingerprint_plot.set_message(tr("fingerprint_plot_select_hint", self.language))
+        layout.addWidget(self.fingerprint_plot)
         return page
 
     def _create_analysis_tab(self) -> QWidget:
@@ -466,6 +482,9 @@ class MainWindow(QMainWindow):
         self.file_heading.setText(tr("target_files", language))
         self.results_title.setText(tr("results_title", language))
         self.playback_group.setTitle(tr("playback_group", language))
+        self.fingerprint_plot_title.setText(tr("fingerprint_plot_title", language))
+        if self._selected_comparison_id is None:
+            self.fingerprint_plot.set_message(tr("fingerprint_plot_select_hint", language))
         self.play_a_button.setText(tr("play_a", language))
         self.play_b_button.setText(tr("play_b", language))
         self.play_stop_button.setText(tr("play_stop", language))
@@ -850,6 +869,13 @@ class MainWindow(QMainWindow):
         row_number = current.row()
         record = self.results_model.record_at(row_number)
         if record is None:
+            self._selected_comparison_id = None
+            self._pending_fingerprint_preview = None
+            if self.fingerprint_preview_worker is not None:
+                self.fingerprint_preview_worker.cancel()
+            self.fingerprint_plot.set_message(
+                tr("fingerprint_plot_select_hint", self.language)
+            )
             self.playback_selection_label.setText(
                 tr("playback_select_result", self.language)
             )
@@ -868,6 +894,65 @@ class MainWindow(QMainWindow):
         )
         self.play_a_button.setEnabled(bool(record.get("path_low")))
         self.play_b_button.setEnabled(bool(record.get("path_high")))
+        self._selected_comparison_id = int(record.get("comparison_id", -1))
+        self._pending_fingerprint_preview = dict(record)
+        self.fingerprint_plot.set_message(
+            tr("fingerprint_plot_loading", self.language)
+        )
+        self._start_pending_fingerprint_preview()
+
+    def _start_pending_fingerprint_preview(self) -> None:
+        if self.fingerprint_preview_worker is not None:
+            if self.fingerprint_preview_worker.isRunning():
+                self.fingerprint_preview_worker.cancel()
+                return
+            self.fingerprint_preview_worker.deleteLater()
+            self.fingerprint_preview_worker = None
+        if self._pending_fingerprint_preview is None or self.index_store is None:
+            return
+        record = self._pending_fingerprint_preview
+        self._pending_fingerprint_preview = None
+        worker = FingerprintPreviewWorker(
+            self.index_store.database_path,
+            record,
+            parent=self,
+        )
+        self.fingerprint_preview_worker = worker
+        worker.completed.connect(self._on_fingerprint_preview_completed)
+        worker.failed.connect(self._on_fingerprint_preview_failed)
+        worker.finished.connect(self._on_fingerprint_preview_worker_finished)
+        worker.start()
+
+    def _on_fingerprint_preview_completed(self, result: dict) -> None:
+        if int(result.get("comparison_id", -1)) != self._selected_comparison_id:
+            return
+        fingerprint_a = result["fingerprint_a"]
+        fingerprint_b = result["fingerprint_b"]
+        self.fingerprint_plot.set_fingerprints(
+            fingerprint_a.landmarks,
+            fingerprint_a.frame_count,
+            fingerprint_b.landmarks,
+            fingerprint_b.frame_count,
+            sample_rate=fingerprint_a.sample_rate,
+            hop_size=fingerprint_a.hop_size,
+            alignment_offset_seconds=float(result.get("alignment_offset_seconds", 0.0)),
+            label_a=str(result.get("name_a", "A")),
+            label_b=str(result.get("name_b", "B")),
+        )
+
+    def _on_fingerprint_preview_failed(self, comparison_id: int, message: str) -> None:
+        if comparison_id == self._selected_comparison_id:
+            self.fingerprint_plot.set_message(
+                tr("fingerprint_plot_error", self.language, error=message)
+            )
+
+    def _on_fingerprint_preview_worker_finished(self) -> None:
+        worker = self.fingerprint_preview_worker
+        self.fingerprint_preview_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._pending_fingerprint_preview is not None:
+            self._start_pending_fingerprint_preview()
 
     def _ensure_audio_player(self) -> bool:
         if self.media_player is not None:
@@ -1107,6 +1192,15 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._balance_file_columns)
 
     def closeEvent(self, event) -> None:
+        if self.fingerprint_preview_worker and self.fingerprint_preview_worker.isRunning():
+            self.fingerprint_preview_worker.cancel()
+            if not self.fingerprint_preview_worker.wait(5000):
+                QMessageBox.warning(
+                    self, tr("scanner_shutdown_title", self.language),
+                    tr("scanner_shutdown_message", self.language),
+                )
+                event.ignore()
+                return
         if self.fingerprint_worker and self.fingerprint_worker.isRunning():
             self.fingerprint_worker.cancel()
             if not self.fingerprint_worker.wait(5000):

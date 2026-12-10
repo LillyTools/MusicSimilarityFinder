@@ -292,3 +292,79 @@ class FingerprintComparisonWorker(QThread):
             self.failed.emit(str(exc))
             summary["cancelled"] = bool(self._cancelled.is_set())
             self.completed.emit(summary, [])
+
+
+class FingerprintPreviewWorker(QThread):
+    """Load the cached A/B fingerprints for one selected result row."""
+
+    completed = Signal(dict)
+    failed = Signal(int, str)
+
+    def __init__(self, database_path: str | Path, result_record: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.database_path = Path(database_path)
+        self.result_record = dict(result_record)
+        self._cancelled = Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    @staticmethod
+    def _read_fingerprint(
+        store: AudioIndexStore,
+        file_id: int,
+        file_revision: int,
+        algorithm_version: str,
+    ) -> AudioFingerprint:
+        cached = store.load_fingerprint(
+            file_id=file_id,
+            file_revision=file_revision,
+            algorithm_version=algorithm_version,
+        )
+        if cached is None:
+            raise RuntimeError("The cached fingerprint for this file is unavailable.")
+        return AudioFingerprint.from_bytes(
+            cached["payload"],
+            frame_count=cached["frame_count"],
+            sample_rate=cached["sample_rate"],
+            hop_size=cached["hop_size"],
+            algorithm_version=algorithm_version,
+        )
+
+    def run(self) -> None:
+        comparison_id = int(self.result_record.get("comparison_id", -1))
+        try:
+            store = AudioIndexStore(self.database_path)
+            version = str(self.result_record.get("fingerprint_version") or FINGERPRINT_VERSION)
+            fingerprint_a = self._read_fingerprint(
+                store,
+                int(self.result_record["file_id_low"]),
+                int(self.result_record["file_revision_low"]),
+                version,
+            )
+            if self._cancelled.is_set():
+                return
+            fingerprint_b = self._read_fingerprint(
+                store,
+                int(self.result_record["file_id_high"]),
+                int(self.result_record["file_revision_high"]),
+                version,
+            )
+            if self._cancelled.is_set():
+                return
+            self.completed.emit(
+                {
+                    "comparison_id": comparison_id,
+                    "fingerprint_a": fingerprint_a,
+                    "fingerprint_b": fingerprint_b,
+                    "alignment_offset_seconds": float(
+                        self.result_record.get("alignment_offset_seconds", 0.0)
+                    ),
+                    "name_a": str(self.result_record.get("name_low", "")),
+                    "name_b": str(self.result_record.get("name_high", "")),
+                }
+            )
+        except Exception as exc:
+            if not self._cancelled.is_set():
+                logger.exception("Could not load cached fingerprints for comparison %s", comparison_id)
+                self.failed.emit(comparison_id, str(exc))
