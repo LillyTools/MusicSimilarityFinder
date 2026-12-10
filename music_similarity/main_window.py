@@ -360,7 +360,6 @@ class MainWindow(QMainWindow):
         self.action_settings.setText(tr("settings", language))
         self.action_exit.setText(tr("exit", language))
         self.action_about.setText(tr("about", language))
-        self.other_button.setText(tr("other", language))
         self.action_add_folder.setToolTip(tr("folder_drop_tooltip", language))
         self.action_start.setToolTip(tr("start_scan", language))
         self.action_pause.setToolTip(tr("resume" if self.paused else "pause", language))
