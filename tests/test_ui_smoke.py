@@ -181,6 +181,56 @@ class UiSmokeTests(unittest.TestCase):
             window.close()
             self.app.processEvents()
 
+    def test_minimum_similarity_setting_refreshes_existing_cached_results(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            window = MainWindow(settings, root / "settings.json")
+            indexed = window.index_store.upsert_audio_files([
+                {"path": str(root / "a.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "b.wav"), "duration_seconds": 20.2},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            window.index_store.enqueue_duration_candidates(
+                ids, options, fingerprint_version=FINGERPRINT_VERSION
+            )
+            job = next(window.index_store.iter_pending_comparison_jobs(
+                ids,
+                candidate_version=window.index_store.comparison_version(
+                    options, FINGERPRINT_VERSION
+                ),
+            ))
+            window.index_store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version=FINGERPRINT_VERSION,
+                similarity_score=0.734,
+                coverage_low=0.8,
+                coverage_high=0.78,
+                matched_landmarks=100,
+                alignment_offset_seconds=0.0,
+            )
+
+            window.settings["comparison_filter"]["min_similarity_percent"] = 73.5
+            window._refresh_visible_comparison_results()
+            self.assertEqual(window.results_model.rowCount(), 0)
+
+            window.settings["comparison_filter"]["min_similarity_percent"] = 73.4
+            window.results_model.set_rows(window._refresh_visible_comparison_results())
+            self.assertEqual(window.results_model.rowCount(), 1)
+            window.close()
+            self.app.processEvents()
+
     def test_about_dialog_contains_clickable_github_link(self):
         settings = copy.deepcopy(DEFAULT_SETTINGS)
         settings["ui"]["language"] = "ko"
