@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 
 from music_similarity.analysis_worker import (
+    AdaptiveGpuWorkerController,
     GpuDeviceScheduler,
     resolve_cpu_worker_count,
     resolve_gpu_worker_count,
@@ -153,6 +154,47 @@ class ParallelWorkerResolutionTests(unittest.TestCase):
         self.assertEqual({first, second}, {"gpu-a", "gpu-b"})
         scheduler.release(first)
         self.assertEqual(scheduler.acquire(), first)
+
+
+    def test_adaptive_gpu_workers_ramp_up_when_throughput_improves(self):
+        controller = AdaptiveGpuWorkerController(3, sample_size=2)
+        self.assertEqual(controller.target_workers, 1)
+        controller.observe(1000, 1.0)
+        self.assertEqual(controller.target_workers, 1)
+        self.assertEqual(controller.observe(1000, 1.0), 2)
+        controller.observe(650, 1.0)
+        self.assertEqual(controller.observe(650, 1.0), 3)
+        self.assertEqual(controller.best_workers, 2)
+
+    def test_adaptive_gpu_workers_back_off_when_extra_worker_slows_down(self):
+        controller = AdaptiveGpuWorkerController(4, sample_size=2)
+        controller.observe(1000, 1.0)
+        controller.observe(1000, 1.0)
+        self.assertEqual(controller.target_workers, 2)
+        controller.observe(300, 1.0)
+        self.assertEqual(controller.observe(300, 1.0), 1)
+        self.assertEqual(controller.target_workers, 1)
+
+    def test_adaptive_gpu_workers_ignore_old_generation_completions(self):
+        controller = AdaptiveGpuWorkerController(3, sample_size=2)
+        self.assertIsNone(
+            controller.observe(1000, 1.0, submitted_workers=2)
+        )
+        self.assertEqual(controller.target_workers, 1)
+
+    def test_adaptive_gpu_worker_limit_is_never_exceeded(self):
+        controller = AdaptiveGpuWorkerController(2, sample_size=2)
+        controller.observe(1000, 1.0)
+        controller.observe(1000, 1.0)
+        self.assertEqual(controller.target_workers, 2)
+        for _ in range(20):
+            controller.observe(1000, 1.0)
+        self.assertLessEqual(controller.target_workers, 2)
+
+    def test_adaptive_gpu_worker_controller_disables_tuning_at_one_worker(self):
+        controller = AdaptiveGpuWorkerController(1, sample_size=2)
+        self.assertIsNone(controller.observe(1000, 1.0))
+        self.assertEqual(controller.target_workers, 1)
 
     def test_auto_resolves_to_one_worker_on_single_core_machine(self):
         self.assertEqual(
