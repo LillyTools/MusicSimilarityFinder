@@ -72,12 +72,12 @@ class OpenClFftAdapterTests(unittest.TestCase):
         pyvkfft = types.ModuleType("pyvkfft")
         pyvkfft.__path__ = []
         fft = types.ModuleType("pyvkfft.fft")
-        queue_holder = {"queue": None}
+        queue_holder = {"queues": []}
 
         def rfftn(source, ndim=None, norm=1, cl_queue=None):
             self.assertEqual(ndim, 1)
             self.assertEqual(norm, 1)
-            self.assertIs(cl_queue, queue_holder["queue"])
+            self.assertTrue(any(cl_queue is queue for queue in queue_holder["queues"]))
             return _FakeArray(np.fft.rfft(source.value, axis=1))
 
         fft.rfftn = rfftn
@@ -97,7 +97,7 @@ class OpenClFftAdapterTests(unittest.TestCase):
         patcher, holder = self._install_fake_modules()
         with patcher:
             backend = OpenClFftBackend("opencl:0:0")
-            holder["queue"] = backend.queue
+            holder["queues"] = list(backend.queues)
             samples = np.arange(32 * 256, dtype=np.float32).reshape(32, 256)
             window = np.hanning(256).astype(np.float32)
             actual = backend.magnitudes(samples, window)
@@ -148,6 +148,51 @@ class OpenClFftAdapterTests(unittest.TestCase):
         self.assertGreaterEqual(stats["lock_wait_seconds"], 0.0)
         self.assertGreaterEqual(stats["service_seconds"], 0.0)
 
+
+    def test_multiple_opencl_queues_allow_independent_concurrent_fft_calls(self):
+        patcher, holder = self._install_fake_modules()
+        with patcher:
+            backend = OpenClFftBackend("opencl:0:0", queue_count=2)
+            holder["queues"] = list(backend.queues)
+            samples = np.arange(8 * 256, dtype=np.float32).reshape(8, 256)
+            window = np.hanning(256).astype(np.float32)
+            state_lock = Lock()
+            active_calls = 0
+            maximum_active_calls = 0
+
+            def slow_rfftn(source, ndim=None, norm=1, cl_queue=None):
+                nonlocal active_calls, maximum_active_calls
+                with state_lock:
+                    active_calls += 1
+                    maximum_active_calls = max(maximum_active_calls, active_calls)
+                try:
+                    time.sleep(0.03)
+                    return _FakeArray(np.fft.rfft(source.value, axis=1))
+                finally:
+                    with state_lock:
+                        active_calls -= 1
+
+            backend.rfftn = slow_rfftn
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                results = list(executor.map(
+                    lambda _index: backend.magnitudes(samples, window),
+                    range(4),
+                ))
+
+        self.assertEqual(backend.queue_count, 2)
+        self.assertEqual(len(backend.queues), 2)
+        self.assertIs(backend.queues[0].context, backend.queues[1].context)
+        self.assertIsNot(backend.queues[0], backend.queues[1])
+        self.assertGreaterEqual(maximum_active_calls, 2)
+        self.assertLessEqual(maximum_active_calls, 2)
+        self.assertEqual(len(results), 4)
+        stats = backend.performance_stats()
+        self.assertEqual(stats["calls"], 4)
+        self.assertEqual(stats["attempts"], 4)
+        self.assertEqual(stats["frames"], 32)
+        queue_stats = backend.queue_stats()
+        self.assertEqual(sum(int(item["calls"]) for item in queue_stats), 4)
+        self.assertTrue(all(int(item["calls"]) >= 1 for item in queue_stats))
 
     def test_failed_fft_attempt_is_counted_separately_from_successful_calls(self):
         patcher, _ = self._install_fake_modules()
