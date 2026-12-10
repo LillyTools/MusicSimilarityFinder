@@ -663,6 +663,7 @@ class FingerprintComparisonWorker(QThread):
         memory_settings: dict[str, Any],
         parallel_settings: dict[str, Any] | None = None,
         compute_settings: dict[str, Any] | None = None,
+        comparison_settings: dict[str, Any] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -672,6 +673,7 @@ class FingerprintComparisonWorker(QThread):
         self.memory_settings = dict(memory_settings)
         self.parallel_settings = dict(parallel_settings or {})
         self.compute_settings = dict(compute_settings or {})
+        self.comparison_settings = dict(comparison_settings or {})
         self._cancelled = Event()
         self._process_cancel_event = None
         self._pause_condition = Condition()
@@ -1478,6 +1480,9 @@ class FingerprintComparisonWorker(QThread):
             results = store.list_comparison_results(
                 limit=2000,
                 fingerprint_version=FINGERPRINT_VERSION,
+                min_similarity_percent=float(
+                    self.comparison_settings.get("min_similarity_percent", 0.0)
+                ),
             )
             self.completed.emit(summary, results)
         except Exception as exc:
