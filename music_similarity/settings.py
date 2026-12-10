@@ -91,6 +91,10 @@ def load_settings() -> tuple[dict[str, Any], Path]:
             raise ValueError("Settings root must be a JSON object.")
         settings = _merge_defaults(DEFAULT_SETTINGS, saved)
         settings["schema_version"] = DEFAULT_SETTINGS["schema_version"]
+        # Reject malformed nested sections instead of letting the UI fail later.
+        for section, defaults in DEFAULT_SETTINGS.items():
+            if isinstance(defaults, dict) and not isinstance(settings.get(section), dict):
+                settings[section] = copy.deepcopy(defaults)
         if not isinstance(settings.get("folders"), list):
             settings["folders"] = []
         settings["folders"] = [

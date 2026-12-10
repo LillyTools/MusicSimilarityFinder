@@ -10,6 +10,30 @@ from PySide6.QtCore import QThread, Signal
 
 logger = logging.getLogger(__name__)
 
+
+def read_audio_metadata(path: str) -> dict:
+    """Read duration and stream properties only; never use tags for matching."""
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(path, easy=False)
+        info = getattr(audio, "info", None) if audio is not None else None
+        if info is None:
+            return {"duration_seconds": None, "sample_rate": None, "channels": None}
+        length = getattr(info, "length", None)
+        duration = float(length) if length is not None else None
+        if duration is not None and (duration <= 0 or duration != duration):
+            duration = None
+        return {
+            "duration_seconds": duration,
+            "sample_rate": getattr(info, "sample_rate", None),
+            "channels": getattr(info, "channels", None),
+        }
+    except Exception as exc:
+        logger.debug("Could not read audio stream metadata for %s: %s", path, exc)
+        return {"duration_seconds": None, "sample_rate": None, "channels": None}
+
+
 AUDIO_EXTENSIONS = {
     ".mp3", ".flac", ".wav", ".wave", ".m4a", ".m4b", ".aac",
     ".ogg", ".oga", ".opus", ".wma", ".aiff", ".aif", ".ape",
@@ -136,6 +160,7 @@ class ScanWorker(QThread):
                                     seen_files.add(file_identity)
 
                                     absolute_path = os.path.abspath(entry.path)
+                                    audio_metadata = read_audio_metadata(absolute_path)
                                     batch.append({
                                         "name": entry.name,
                                         "path": absolute_path,
@@ -146,6 +171,7 @@ class ScanWorker(QThread):
                                             stat_result, "st_mtime_ns",
                                             int(stat_result.st_mtime * 1_000_000_000)
                                         )),
+                                        **audio_metadata,
                                     })
                                     discovered += 1
 

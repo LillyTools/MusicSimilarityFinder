@@ -10,7 +10,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QFileSystemModel, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
-    QStatusBar, QTabWidget, QTableView, QTreeWidget, QTreeWidgetItem,
+    QStatusBar, QTabWidget, QTableView, QTreeView, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit,
 )
 
@@ -129,10 +129,6 @@ class MainWindow(QMainWindow):
             QDir.Filter.AllDirs | QDir.Filter.NoDotAndDotDot | QDir.Filter.Drives
         )
         self.folder_model.setRootPath("")
-        self.folder_tree = QTreeWidget()
-        # QFileSystemModel is displayed in a QTreeView below; use a tree view
-        # so drive and directory hierarchy remains native to the platform.
-        from PySide6.QtWidgets import QTreeView
         self.folder_tree_view = QTreeView()
         self.folder_tree_view.setModel(self.folder_model)
         self.folder_tree_view.setRootIndex(QModelIndex())

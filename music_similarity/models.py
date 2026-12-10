@@ -17,7 +17,7 @@ def format_bytes(value: int) -> str:
 
 
 class AudioFilesModel(QAbstractTableModel):
-    HEADERS = ("파일명", "폴더", "형식", "크기")
+    HEADERS = ("파일명", "폴더", "형식", "재생시간")
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -42,9 +42,18 @@ class AudioFilesModel(QAbstractTableModel):
             if column == 2:
                 return row.get("extension", "").upper().lstrip(".")
             if column == 3:
-                return format_bytes(int(row.get("size", 0)))
+                duration = row.get("duration_seconds")
+                if duration is None:
+                    return "정보 없음"
+                seconds = int(round(float(duration)))
+                return f"{seconds // 60:02d}:{seconds % 60:02d}"
         if role == Qt.ItemDataRole.ToolTipRole:
-            return row.get("path", "")
+            details = [row.get("path", "")]
+            if row.get("sample_rate"):
+                details.append(f"샘플레이트: {row['sample_rate']} Hz")
+            if row.get("channels"):
+                details.append(f"채널: {row['channels']}")
+            return "\n".join(details)
         if role == Qt.ItemDataRole.UserRole:
             return row
         if role == Qt.ItemDataRole.TextAlignmentRole and index.column() == 3:

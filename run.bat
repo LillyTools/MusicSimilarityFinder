@@ -17,9 +17,16 @@ if exist ".venv\Scripts\python.exe" (
 set "PY_LAUNCHER="
 where py >nul 2>nul
 if not errorlevel 1 (
-    py -3.13 --version >nul 2>nul && set "PY_LAUNCHER=py -3.13"
-    if not defined PY_LAUNCHER py -3.12 --version >nul 2>nul && set "PY_LAUNCHER=py -3.12"
-    if not defined PY_LAUNCHER py -3.11 --version >nul 2>nul && set "PY_LAUNCHER=py -3.11"
+    py -3.13 --version >nul 2>nul
+    if not errorlevel 1 set "PY_LAUNCHER=py -3.13"
+    if not defined PY_LAUNCHER (
+        py -3.12 --version >nul 2>nul
+        if not errorlevel 1 set "PY_LAUNCHER=py -3.12"
+    )
+    if not defined PY_LAUNCHER (
+        py -3.11 --version >nul 2>nul
+        if not errorlevel 1 set "PY_LAUNCHER=py -3.11"
+    )
 )
 
 if not defined PY_LAUNCHER (
