@@ -30,16 +30,24 @@ if not exist "%MICROMAMBA_EXE%" (
     rmdir /S /Q "%TOOLS_DIR%\Library" >nul 2>nul
 )
 
-if not exist "%OPENCL_ENV%\python.exe" (
-    echo [2/4] Creating Python 3.14 OpenCL + Qt environment...
-    "%MICROMAMBA_EXE%" create --yes --root-prefix "%MICROMAMBA_ROOT_PREFIX%" --prefix "%OPENCL_ENV%" --channel conda-forge python=3.14 pip pyopencl pyvkfft=2025.1.1 pyside6
-    if errorlevel 1 goto OPENCL_INSTALL_ERROR
+if exist "%OPENCL_ENV%\python.exe" (
+    if exist "%OPENCL_ENV%\conda-meta\history" (
+        echo [2/4] Repairing the existing micromamba environment...
+        echo Reinstalling conda-managed Qt and OpenCL packages.
+        "%MICROMAMBA_EXE%" install --yes --force-reinstall --root-prefix "%MICROMAMBA_ROOT_PREFIX%" --prefix "%OPENCL_ENV%" --channel conda-forge pyside6 pyopencl pyvkfft=2025.1.1
+        if errorlevel 1 goto OPENCL_INSTALL_ERROR
+    ) else (
+        echo [2/4] Replacing the legacy pip/venv environment...
+        echo This folder contains only the application's Python environment.
+        echo It will be recreated with a clean, conda-managed Qt runtime.
+        rmdir /S /Q "%OPENCL_ENV%"
+        if exist "%OPENCL_ENV%" goto OPENCL_ENV_REMOVE_ERROR
+        call :CREATE_OPENCL_ENV
+        if errorlevel 1 goto OPENCL_INSTALL_ERROR
+    )
 ) else (
-    echo [2/4] Repairing the existing OpenCL environment...
-    echo Removing pip Qt bindings to prevent a mixed Qt DLL runtime...
-    "%OPENCL_ENV%\python.exe" -m pip uninstall -y PySide6 PySide6-Essentials PySide6-Addons shiboken6
-    if errorlevel 1 goto OPENCL_INSTALL_ERROR
-    "%MICROMAMBA_EXE%" install --yes --force-reinstall --root-prefix "%MICROMAMBA_ROOT_PREFIX%" --prefix "%OPENCL_ENV%" --channel conda-forge pyside6
+    echo [2/4] Creating Python 3.14 OpenCL + Qt environment...
+    call :CREATE_OPENCL_ENV
     if errorlevel 1 goto OPENCL_INSTALL_ERROR
 )
 
@@ -65,6 +73,18 @@ echo OpenCL environment installation completed.
 echo Start this environment with run_opencl.bat.
 pause
 exit /b 0
+
+:CREATE_OPENCL_ENV
+"%MICROMAMBA_EXE%" create --yes --root-prefix "%MICROMAMBA_ROOT_PREFIX%" --prefix "%OPENCL_ENV%" --channel conda-forge python=3.14 pip pyopencl pyvkfft=2025.1.1 pyside6
+exit /b %errorlevel%
+
+:OPENCL_ENV_REMOVE_ERROR
+echo.
+echo [ERROR] Could not remove the old Python environment:
+echo "%OPENCL_ENV%"
+echo Close programs using this environment and retry.
+pause
+exit /b 1
 
 :QT_OPENCL_IMPORT_ERROR
 echo.
