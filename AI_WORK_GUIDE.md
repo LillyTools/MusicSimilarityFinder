@@ -1019,3 +1019,13 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - The Results model shows review status as its last column. Buttons update the selected comparison row and persist it through AudioIndexStore. Existing databases add the columns through an idempotent schema migration; unreviewed is the default.
 - Manual labels never modify fingerprint score, coverage, offset, or automated similarity. They record the human's listening verdict and can later be exported/used to build a labelled validation corpus.
 - Resetting to `unreviewed` clears the review timestamp and note. Do not treat a manual label as proof without an actual listener review; do not auto-delete based on it.
+
+
+
+## 26. Exporting the manually reviewed comparison corpus
+
+- The Results tab's **Export Reviewed CSV** action writes reviewed comparisons to a user-selected CSV file on a background QThread.
+- Rows labelled `unreviewed` are excluded. `same_recording`, `different_recording`, and `hold` are included by default. The export helper accepts `include_hold=False` when hold rows should be omitted.
+- `AudioIndexStore.iter_reviewed_comparison_results()` streams rows with SQLite `fetchmany()`; the exporter does not materialize the full dataset in memory. CSV uses UTF-8 with BOM for spreadsheet compatibility.
+- Columns: `comparison_id`, `path_a`, `path_b`, `review_status`, `reviewed_at`, `review_note`, `experimental_similarity_score`, `coverage_a`, `coverage_b`, `matched_landmarks`, `alignment_offset_seconds`, `fingerprint_version`.
+- Keep human review labels separate from experimental similarity scores. Never use the current score as a confirmed same-recording verdict or trigger automatic deletion/grouping from this export.

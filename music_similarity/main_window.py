@@ -20,6 +20,7 @@ from .analysis_worker import (
     CandidateQueueWorker,
     FingerprintComparisonWorker,
     FingerprintPreviewWorker,
+    ReviewExportWorker,
 )
 from .database import AudioIndexStore
 from .models import AudioFilesModel, ComparisonResultsModel
@@ -131,6 +132,7 @@ class MainWindow(QMainWindow):
         self._playback_is_seeking = False
         self._current_playback_side: str | None = None
         self.fingerprint_preview_worker: FingerprintPreviewWorker | None = None
+        self.review_export_worker: ReviewExportWorker | None = None
         self._pending_fingerprint_preview: dict | None = None
         self._selected_comparison_id: int | None = None
         self._candidate_queue_result: tuple[int, int, bool] | None = None
@@ -186,6 +188,7 @@ class MainWindow(QMainWindow):
         self.main_toolbar.setFloatable(False)
         self.main_toolbar.setAllowedAreas(Qt.ToolBarArea.TopToolBarArea)
         self.main_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.main_toolbar.addAction(self.action_add_folder)
         self.main_toolbar.addAction(self.action_start)
         self.main_toolbar.addAction(self.action_pause)
         self.main_toolbar.addAction(self.action_stop)
@@ -195,8 +198,6 @@ class MainWindow(QMainWindow):
         self.main_toolbar.addSeparator()
 
         self.other_menu = QMenu(self)
-        self.other_menu.addAction(self.action_add_folder)
-        self.other_menu.addSeparator()
         self.other_menu.addAction(self.action_exit)
         self.other_button = QToolButton(self)
         self.other_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -410,6 +411,13 @@ class MainWindow(QMainWindow):
             button.setEnabled(False)
             review_buttons.addWidget(button)
         review_layout.addLayout(review_buttons)
+        review_export_row = QHBoxLayout()
+        review_export_row.addStretch(1)
+        self.review_export_button = QPushButton()
+        self.review_export_button.setEnabled(self.index_store is not None)
+        self.review_export_button.clicked.connect(self._export_reviewed_labels)
+        review_export_row.addWidget(self.review_export_button)
+        review_layout.addLayout(review_export_row)
         layout.addWidget(review_group)
 
         playback_group = QGroupBox()
@@ -511,6 +519,7 @@ class MainWindow(QMainWindow):
         self.review_different_button.setText(tr("review_mark_different", language))
         self.review_hold_button.setText(tr("review_mark_hold", language))
         self.review_reset_button.setText(tr("review_mark_unreviewed", language))
+        self.review_export_button.setText(tr("review_export", language))
         self.playback_group.setTitle(tr("playback_group", language))
         self.fingerprint_plot_title.setText(tr("fingerprint_plot_title", language))
         self.fingerprint_plot.set_language(language)
@@ -976,6 +985,56 @@ class MainWindow(QMainWindow):
 
 
 
+    def _export_reviewed_labels(self) -> None:
+        if self.index_store is None:
+            return
+        if self.review_export_worker is not None and self.review_export_worker.isRunning():
+            return
+        default_path = Path.home() / "reviewed_comparisons.csv"
+        selected_path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("review_export_dialog_title", self.language),
+            str(default_path),
+            tr("review_export_filter", self.language),
+        )
+        if not selected_path:
+            return
+        output_path = Path(selected_path)
+        if output_path.suffix.lower() != ".csv":
+            output_path = output_path.with_suffix(".csv")
+
+        worker = ReviewExportWorker(
+            self.index_store.database_path,
+            output_path,
+            parent=self,
+        )
+        self.review_export_worker = worker
+        self.review_export_button.setEnabled(False)
+        worker.exported.connect(self._on_review_exported)
+        worker.failed.connect(self._on_review_export_failed)
+        worker.finished.connect(self._on_review_export_worker_finished)
+        worker.start()
+        self.statusBar().showMessage(tr("review_export_started", self.language), 5000)
+
+    def _on_review_exported(self, output_path: str, count: int) -> None:
+        key = "review_export_finished" if count else "review_export_empty"
+        message = tr(key, self.language, count=count, path=output_path)
+        self.statusBar().showMessage(message, 10000)
+        self.analysis_log.appendPlainText(message)
+
+    def _on_review_export_failed(self, message: str) -> None:
+        logger.error("Review label CSV export failed: %s", message)
+        translated = tr("review_export_error", self.language, error=message)
+        self.statusBar().showMessage(translated, 10000)
+        self.analysis_log.appendPlainText(translated)
+
+    def _on_review_export_worker_finished(self) -> None:
+        worker = self.review_export_worker
+        self.review_export_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self.review_export_button.setEnabled(self.index_store is not None)
+
     def _set_selected_review_status(self, status: str) -> None:
         row_index = self.results_view.currentIndex().row()
         record = self.results_model.record_at(row_index)
@@ -1285,6 +1344,14 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._balance_file_columns)
 
     def closeEvent(self, event) -> None:
+        if self.review_export_worker and self.review_export_worker.isRunning():
+            if not self.review_export_worker.wait(5000):
+                QMessageBox.warning(
+                    self, tr("scanner_shutdown_title", self.language),
+                    tr("scanner_shutdown_message", self.language),
+                )
+                event.ignore()
+                return
         if self.fingerprint_preview_worker and self.fingerprint_preview_worker.isRunning():
             self.fingerprint_preview_worker.cancel()
             if not self.fingerprint_preview_worker.wait(5000):

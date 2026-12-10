@@ -60,8 +60,10 @@ class UiSmokeTests(unittest.TestCase):
             ]
             self.assertEqual(
                 toolbar_texts,
-                ["Start Scan", "Pause", "Stop", "Settings", "About"],
+                ["Add Folder", "Start Scan", "Pause", "Stop", "Settings", "About"],
             )
+            self.assertNotIn(window.action_add_folder, window.other_menu.actions())
+            self.assertEqual(window.review_export_button.text(), "Export Reviewed CSV")
             self.assertEqual(window.other_button.text(), "More")
             self.assertFalse(window.menuBar().isVisible())
             window.close()

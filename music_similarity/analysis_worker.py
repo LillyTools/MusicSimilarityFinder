@@ -18,6 +18,7 @@ from .audio_fingerprint import (
 )
 from .database import AudioIndexStore
 from .memory_budget import MemoryBudget
+from .review_export import export_reviewed_comparisons
 
 logger = logging.getLogger(__name__)
 
@@ -368,3 +369,25 @@ class FingerprintPreviewWorker(QThread):
             if not self._cancelled.is_set():
                 logger.exception("Could not load cached fingerprints for comparison %s", comparison_id)
                 self.failed.emit(comparison_id, str(exc))
+
+
+
+class ReviewExportWorker(QThread):
+    """Export manually reviewed comparison rows without blocking the GUI."""
+
+    exported = Signal(str, int)
+    failed = Signal(str)
+
+    def __init__(self, database_path: str | Path, output_path: str | Path, parent=None) -> None:
+        super().__init__(parent)
+        self.database_path = Path(database_path)
+        self.output_path = Path(output_path)
+
+    def run(self) -> None:
+        try:
+            store = AudioIndexStore(self.database_path)
+            count = export_reviewed_comparisons(store, self.output_path)
+            self.exported.emit(str(self.output_path), count)
+        except Exception as exc:
+            logger.exception("Could not export reviewed comparison labels")
+            self.failed.emit(str(exc))

@@ -759,6 +759,50 @@ class AudioIndexStore:
         finally:
             connection.close()
 
+    def iter_reviewed_comparison_results(
+        self,
+        batch_size: int = 500,
+        *,
+        include_hold: bool = True,
+    ):
+        """Yield human-reviewed comparison rows in bounded batches."""
+        size = int(batch_size)
+        if size < 1:
+            raise ValueError("batch_size must be at least 1")
+        query = """
+            SELECT
+                r.comparison_id,
+                low.path AS path_a,
+                high.path AS path_b,
+                r.review_status,
+                r.reviewed_at,
+                r.review_note,
+                r.similarity_score,
+                r.coverage_low,
+                r.coverage_high,
+                r.matched_landmarks,
+                r.alignment_offset_seconds,
+                r.fingerprint_version
+            FROM comparison_results r
+            JOIN audio_files low ON low.file_id = r.file_id_low
+            JOIN audio_files high ON high.file_id = r.file_id_high
+            WHERE r.review_status != 'unreviewed'
+        """
+        if not include_hold:
+            query += " AND r.review_status != 'hold'"
+        query += " ORDER BY r.comparison_id ASC"
+        connection = self._connect()
+        try:
+            cursor = connection.execute(query)
+            while True:
+                rows = cursor.fetchmany(size)
+                if not rows:
+                    break
+                for row in rows:
+                    yield dict(row)
+        finally:
+            connection.close()
+
     def count_comparison_reviews(self, review_status: str | None = None) -> int:
         """Count reviewed rows, optionally filtered by a review status."""
         connection = self._connect()

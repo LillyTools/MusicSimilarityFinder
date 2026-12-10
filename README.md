@@ -799,3 +799,13 @@ CI는 결과 행 선택에 따른 A/B 파일 경로/이름 표시와 재생 컨�
 - Results 행을 선택하고 사용자 검토 영역의 버튼을 누르면 SQLite `comparison_results`의 review_status/reviewed_at/review_note에 저장된다. 검토 상태 변경은 fingerprint score나 coverage를 수정하지 않는다.
 - 검토 라벨은 점수 threshold나 알고리즘 결과를 자동으로 바꾸지 않는다. 사용자가 실제 청취한 뒤 확인한 결과를 기록하는 데이터셋 라벨로 활용할 수 있다.
 - `unreviewed`로 초기화하면 reviewed_at/review_note를 비우고 상태를 원복한다. 기존 DB는 schema migration으로 기본 `unreviewed` 값을 받는다.
+
+
+
+## 26. 검토 라벨 CSV 내보내기
+
+- Results 탭의 사용자 검토 영역에서 **검토 라벨 CSV 내보내기**를 누르면 검토된 비교 결과를 파일로 저장한다. 파일 선택 및 내보내기는 별도 QThread에서 실행되어 GUI를 막지 않는다.
+- `unreviewed` 행은 내보내지 않는다. `same_recording`, `different_recording`, `hold` 라벨은 기본 포함한다. 내부 내보내기 함수는 `include_hold=False`로 보류 행을 제외할 수 있다.
+- SQLite 결과를 `fetchmany()`로 일정 묶음씩 읽고 CSV에 순차 기록한다. 데이터 전체를 메모리에 적재하지 않으며 UTF-8 BOM(`utf-8-sig`)을 사용해 Windows Excel에서 한글이 깨질 가능성을 줄인다.
+- CSV 열: `comparison_id`, `path_a`, `path_b`, `review_status`, `reviewed_at`, `review_note`, `experimental_similarity_score`, `coverage_a`, `coverage_b`, `matched_landmarks`, `alignment_offset_seconds`, `fingerprint_version`.
+- 유사도 관련 수치는 검증 전 실험값이다. 파일 이름, 태그, 파일 크기를 유사도 입력으로 사용하지 않으며, CSV 역시 실제 사람 검토 라벨과 모델의 실험 수치를 구분해 보존한다.
