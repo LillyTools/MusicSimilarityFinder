@@ -160,7 +160,55 @@ class AudioIndexStore:
                     "CREATE INDEX IF NOT EXISTS idx_comparison_results_score "
                     "ON comparison_results(similarity_score DESC, created_at DESC)"
                 )
-                connection.execute("PRAGMA user_version = 5")
+                # Cache numerical pair scores independently from the duration
+                # filter that happened to select the pair for comparison.
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS comparison_cache (
+                        file_id_low INTEGER NOT NULL REFERENCES audio_files(file_id) ON DELETE CASCADE,
+                        file_id_high INTEGER NOT NULL REFERENCES audio_files(file_id) ON DELETE CASCADE,
+                        file_revision_low INTEGER NOT NULL,
+                        file_revision_high INTEGER NOT NULL,
+                        fingerprint_version TEXT NOT NULL,
+                        similarity_score REAL NOT NULL CHECK(similarity_score >= 0 AND similarity_score <= 1),
+                        coverage_low REAL NOT NULL CHECK(coverage_low >= 0 AND coverage_low <= 1),
+                        coverage_high REAL NOT NULL CHECK(coverage_high >= 0 AND coverage_high <= 1),
+                        matched_landmarks INTEGER NOT NULL CHECK(matched_landmarks >= 0),
+                        alignment_offset_seconds REAL NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY(
+                            file_id_low, file_id_high,
+                            file_revision_low, file_revision_high,
+                            fingerprint_version
+                        ),
+                        CHECK(file_id_low < file_id_high),
+                        CHECK(file_revision_low > 0 AND file_revision_high > 0)
+                    )
+                    """
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comparison_cache_version "
+                    "ON comparison_cache(fingerprint_version)"
+                )
+                # Backfill results written by older versions before this cache
+                # table existed, so existing libraries are not re-compared.
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO comparison_cache (
+                        file_id_low, file_id_high,
+                        file_revision_low, file_revision_high, fingerprint_version,
+                        similarity_score, coverage_low, coverage_high,
+                        matched_landmarks, alignment_offset_seconds, created_at
+                    )
+                    SELECT
+                        file_id_low, file_id_high,
+                        file_revision_low, file_revision_high, fingerprint_version,
+                        similarity_score, coverage_low, coverage_high,
+                        matched_landmarks, alignment_offset_seconds, created_at
+                    FROM comparison_results
+                    """
+                )
+                connection.execute("PRAGMA user_version = 6")
         finally:
             connection.close()
 
@@ -356,9 +404,27 @@ class AudioIndexStore:
                         file_id_low, file_id_high,
                         file_revision_low, file_revision_high,
                         algorithm_version, state
-                    ) VALUES (?, ?, ?, ?, ?, 'pending')
+                    )
+                    SELECT ?, ?, ?, ?, ?, 'pending'
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM comparison_cache cached
+                        WHERE cached.file_id_low = ?
+                            AND cached.file_id_high = ?
+                            AND cached.file_revision_low = ?
+                            AND cached.file_revision_high = ?
+                            AND cached.fingerprint_version = ?
+                    )
                     """,
-                    pending,
+                    [
+                        (
+                            low_id, high_id, low_revision, high_revision,
+                            candidate_version,
+                            low_id, high_id, low_revision, high_revision,
+                            str(fingerprint_version),
+                        )
+                        for low_id, high_id, low_revision, high_revision, candidate_version
+                        in pending
+                    ],
                 )
             inserted += connection.total_changes - before
             pending.clear()
@@ -669,6 +735,32 @@ class AudioIndexStore:
                 )
                 connection.execute(
                     """
+                    INSERT INTO comparison_cache (
+                        file_id_low, file_id_high,
+                        file_revision_low, file_revision_high, fingerprint_version,
+                        similarity_score, coverage_low, coverage_high,
+                        matched_landmarks, alignment_offset_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(
+                        file_id_low, file_id_high,
+                        file_revision_low, file_revision_high, fingerprint_version
+                    ) DO UPDATE SET
+                        similarity_score = excluded.similarity_score,
+                        coverage_low = excluded.coverage_low,
+                        coverage_high = excluded.coverage_high,
+                        matched_landmarks = excluded.matched_landmarks,
+                        alignment_offset_seconds = excluded.alignment_offset_seconds,
+                        created_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        int(file_id_low), int(file_id_high),
+                        int(file_revision_low), int(file_revision_high),
+                        str(fingerprint_version), values[0], values[1], values[2],
+                        max(0, int(matched_landmarks)), values[3],
+                    ),
+                )
+                connection.execute(
+                    """
                     UPDATE comparison_jobs
                     SET state = 'completed', error_message = NULL,
                         updated_at = CURRENT_TIMESTAMP
@@ -749,11 +841,46 @@ class AudioIndexStore:
                 for offset in range(0, len(identifiers), 800):
                     batch = identifiers[offset:offset + 800]
                     placeholders = ",".join("?" for _ in batch)
+                    cached_pairs = connection.execute(
+                        f"""
+                        SELECT DISTINCT
+                            file_id_low, file_id_high,
+                            file_revision_low, file_revision_high,
+                            fingerprint_version
+                        FROM comparison_results
+                        WHERE comparison_id IN ({placeholders})
+                        """,
+                        batch,
+                    ).fetchall()
                     cursor = connection.execute(
                         f"DELETE FROM comparison_jobs WHERE comparison_id IN ({placeholders})",
                         batch,
                     )
                     deleted += max(0, int(cursor.rowcount))
+                    # Explicitly removing a result also clears its cache, unless
+                    # another legacy result row still references the same pair.
+                    for cached in cached_pairs:
+                        connection.execute(
+                            """
+                            DELETE FROM comparison_cache
+                            WHERE file_id_low = ? AND file_id_high = ?
+                                AND file_revision_low = ? AND file_revision_high = ?
+                                AND fingerprint_version = ?
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM comparison_results remaining
+                                    WHERE remaining.file_id_low = comparison_cache.file_id_low
+                                        AND remaining.file_id_high = comparison_cache.file_id_high
+                                        AND remaining.file_revision_low = comparison_cache.file_revision_low
+                                        AND remaining.file_revision_high = comparison_cache.file_revision_high
+                                        AND remaining.fingerprint_version = comparison_cache.fingerprint_version
+                                )
+                            """,
+                            (
+                                int(cached["file_id_low"]), int(cached["file_id_high"]),
+                                int(cached["file_revision_low"]), int(cached["file_revision_high"]),
+                                str(cached["fingerprint_version"]),
+                            ),
+                        )
             return deleted
         finally:
             connection.close()
