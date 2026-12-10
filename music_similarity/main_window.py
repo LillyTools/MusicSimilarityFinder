@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import resolve_language, tr
+from .audio_fingerprint import FINGERPRINT_VERSION
 from .analysis_worker import (
     CandidateQueueWorker,
     FingerprintComparisonWorker,
@@ -1525,8 +1526,27 @@ class MainWindow(QMainWindow):
             tr(key, self.language, processed=processed, total=total)
         )
 
+    def _refresh_visible_comparison_results(self) -> list[dict]:
+        if self.index_store is None:
+            return []
+        return self.index_store.list_comparison_results(
+            limit=2000,
+            fingerprint_version=FINGERPRINT_VERSION,
+            min_similarity_percent=float(
+                self.settings.get("comparison_filter", {}).get(
+                    "min_similarity_percent", 0.0
+                )
+            ),
+        )
+
     def _on_fingerprint_completed(self, summary: dict, rows: list) -> None:
         self._fingerprint_analysis_summary = dict(summary)
+        try:
+            # Query again using the current setting. This also handles a user
+            # changing the threshold while the background comparison was active.
+            rows = self._refresh_visible_comparison_results()
+        except Exception:
+            logger.exception("Could not refresh comparison results using the current score filter")
         self.results_model.set_rows(rows)
         self.results_message.setText(
             tr("fingerprint_results_note", self.language, count=len(rows))
@@ -1578,6 +1598,10 @@ class MainWindow(QMainWindow):
                 self.worker.language = self.language
             self._save_settings()
             self._retranslate_ui()
+            # A score threshold change only changes the visible Results list.
+            # Reload cached rows immediately when no analysis worker is active.
+            if not (self.scanning or self.queueing_candidates or self.analyzing_audio):
+                self._refresh_visible_comparison_results()
             if old_language != self.language:
                 self.statusBar().showMessage(tr("settings_saved", self.language), 4000)
             else:
