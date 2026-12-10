@@ -94,13 +94,16 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(window.index_store.count_files(), 2)
             # Wait for the asynchronous duration-candidate reservation stage.
             deadline = __import__("time").monotonic() + 5
-            while window.queueing_candidates and __import__("time").monotonic() < deadline:
+            while (window.queueing_candidates or window.analyzing_audio) and __import__("time").monotonic() < deadline:
                 self.app.processEvents()
                 __import__("time").sleep(0.01)
             self.app.processEvents()
             self.assertFalse(window.queueing_candidates)
+            self.assertFalse(window.analyzing_audio)
             self.assertEqual(window.index_store.count_comparison_jobs(), 1)
-            self.assertEqual(window.index_store.count_comparison_jobs("pending"), 1)
+            self.assertEqual(window.index_store.count_comparison_jobs("completed"), 1)
+            self.assertEqual(window.index_store.count_comparison_results(), 1)
+            self.assertEqual(window.results_model.rowCount(), 1)
             window.close()
             self.app.processEvents()
 

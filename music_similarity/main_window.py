@@ -15,9 +15,9 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import resolve_language, tr
-from .analysis_worker import CandidateQueueWorker
+from .analysis_worker import CandidateQueueWorker, FingerprintComparisonWorker
 from .database import AudioIndexStore
-from .models import AudioFilesModel
+from .models import AudioFilesModel, ComparisonResultsModel
 from .scanner import ScanWorker
 from .settings import save_settings
 from .settings_dialog import SettingsDialog
@@ -116,7 +116,10 @@ class MainWindow(QMainWindow):
             logger.exception("Could not initialize the persistent audio index")
         self._scanned_file_ids: set[int] = set()
         self.candidate_worker: CandidateQueueWorker | None = None
+        self.fingerprint_worker: FingerprintComparisonWorker | None = None
         self.queueing_candidates = False
+        self.analyzing_audio = False
+        self._fingerprint_analysis_summary: dict | None = None
         self._candidate_queue_result: tuple[int, int, bool] | None = None
         self.language = resolve_language(settings.get("ui", {}).get("language", "auto"))
         self.worker: ScanWorker | None = None
@@ -350,9 +353,23 @@ class MainWindow(QMainWindow):
         self.results_title.setStyleSheet("font-size: 16px; font-weight: 600;")
         layout.addWidget(self.results_title)
         self.results_message = QLabel()
-        self.results_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.results_message.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.results_message.setWordWrap(True)
-        layout.addWidget(self.results_message, 1)
+        layout.addWidget(self.results_message)
+        self.results_model = ComparisonResultsModel(parent=self, language=self.language)
+        self.results_view = QTableView()
+        self.results_view.setModel(self.results_model)
+        self.results_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.results_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.results_view.setAlternatingRowColors(True)
+        self.results_view.setSortingEnabled(False)
+        self.results_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        result_header = self.results_view.horizontalHeader()
+        result_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        result_header.setStretchLastSection(False)
+        result_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        result_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.results_view, 1)
         return page
 
     def _create_analysis_tab(self) -> QWidget:
@@ -397,7 +414,17 @@ class MainWindow(QMainWindow):
         self.folder_list.setHeaderLabels([tr("target_folders", language)])
         self.file_heading.setText(tr("target_files", language))
         self.results_title.setText(tr("results_title", language))
-        self.results_message.setText(tr("results_not_ready", language))
+        self.results_model.set_language(language)
+        result_count = self.results_model.rowCount()
+        self.results_message.setText(
+            tr("fingerprint_results_note", language, count=result_count)
+            if result_count else tr("results_not_ready", language)
+        )
+        self.tabs.setTabText(
+            1,
+            tr("tab_results_count", language, count=result_count)
+            if result_count else tr("tab_results", language),
+        )
         self.analysis_title.setText(tr("analysis_title", language))
         self.analysis_log.setPlaceholderText(tr("analysis_placeholder", language))
         self.folder_list.setToolTip(tr("folder_drop_tooltip", language))
@@ -527,7 +554,7 @@ class MainWindow(QMainWindow):
         )
 
     def start_scan(self) -> None:
-        if self.scanning or self.queueing_candidates:
+        if self.scanning or self.queueing_candidates or self.analyzing_audio:
             return
         roots = self._selected_folders()
         if not roots:
@@ -571,7 +598,12 @@ class MainWindow(QMainWindow):
         display_rows = rows
         if self.index_store is not None:
             try:
-                display_rows = self.index_store.upsert_audio_files(rows)
+                cache_settings = self.settings.get("cache", {})
+                display_rows = self.index_store.upsert_audio_files(
+                    rows,
+                    recompute_when_size_changes=bool(cache_settings.get("recompute_when_size_changes", True)),
+                    recompute_when_mtime_changes=bool(cache_settings.get("recompute_when_mtime_changes", True)),
+                )
                 self._scanned_file_ids.update(
                     int(row["file_id"]) for row in display_rows if row.get("file_id") is not None
                 )
@@ -592,7 +624,12 @@ class MainWindow(QMainWindow):
         logger.warning(message)
 
     def toggle_pause(self) -> None:
-        active_worker = self.worker if self.scanning else self.candidate_worker
+        if self.scanning:
+            active_worker = self.worker
+        elif self.queueing_candidates:
+            active_worker = self.candidate_worker
+        else:
+            active_worker = self.fingerprint_worker
         if active_worker is None or not active_worker.isRunning():
             return
         if self.paused:
@@ -614,6 +651,11 @@ class MainWindow(QMainWindow):
         elif self.candidate_worker and self.candidate_worker.isRunning():
             self.candidate_worker.cancel()
             self.status_label.setText(tr("candidate_queue_stop_requested", self.language))
+            self.action_pause.setEnabled(False)
+            self.action_stop.setEnabled(False)
+        elif self.fingerprint_worker and self.fingerprint_worker.isRunning():
+            self.fingerprint_worker.cancel()
+            self.status_label.setText(tr("fingerprint_stop_requested", self.language))
             self.action_pause.setEnabled(False)
             self.action_stop.setEnabled(False)
 
@@ -711,6 +753,84 @@ class MainWindow(QMainWindow):
             self.analysis_log.appendPlainText(message)
             logger.info(message)
         self._candidate_queue_result = None
+        self._start_fingerprint_analysis()
+
+    def _start_fingerprint_analysis(self) -> None:
+        if self.index_store is None or not self._scanned_file_ids:
+            return
+        self.analyzing_audio = True
+        self._fingerprint_analysis_summary = None
+        self.action_start.setEnabled(False)
+        self.paused = False
+        self.action_pause.setEnabled(True)
+        self.action_pause.setText(tr("pause", self.language))
+        self.action_stop.setEnabled(True)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.status_label.setText(tr("fingerprint_analysis_started", self.language))
+        self.analysis_log.appendPlainText(tr("fingerprint_analysis_started", self.language))
+
+        self.fingerprint_worker = FingerprintComparisonWorker(
+            self.index_store.database_path,
+            sorted(self._scanned_file_ids),
+            dict(self.settings.get("duration_filter", {})),
+            dict(self.settings.get("memory", {})),
+            parent=self,
+        )
+        self.fingerprint_worker.progress.connect(self._on_fingerprint_progress)
+        self.fingerprint_worker.completed.connect(self._on_fingerprint_completed)
+        self.fingerprint_worker.failed.connect(self._on_fingerprint_failed)
+        self.fingerprint_worker.finished.connect(self._on_fingerprint_worker_thread_finished)
+        self.fingerprint_worker.start()
+
+    def _on_fingerprint_progress(self, stage: str, processed: int, total: int) -> None:
+        key = "fingerprint_progress" if stage == "fingerprint" else "comparison_progress"
+        self.status_label.setText(
+            tr(key, self.language, processed=processed, total=total)
+        )
+
+    def _on_fingerprint_completed(self, summary: dict, rows: list) -> None:
+        self._fingerprint_analysis_summary = dict(summary)
+        self.results_model.set_rows(rows)
+        self.results_message.setText(
+            tr("fingerprint_results_note", self.language, count=len(rows))
+        )
+        self.tabs.setTabText(1, tr("tab_results_count", self.language, count=len(rows)))
+
+    def _on_fingerprint_failed(self, message: str) -> None:
+        logger.error("Fingerprint analysis failed: %s", message)
+        self.analysis_log.appendPlainText(
+            tr("fingerprint_analysis_error", self.language, error=message)
+        )
+
+    def _on_fingerprint_worker_thread_finished(self) -> None:
+        self.analyzing_audio = False
+        self.paused = False
+        self.progress_bar.setVisible(False)
+        self.action_start.setEnabled(True)
+        self.action_pause.setEnabled(False)
+        self.action_pause.setText(tr("pause", self.language))
+        self.action_stop.setEnabled(False)
+        worker = self.fingerprint_worker
+        self.fingerprint_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+        if self._fingerprint_analysis_summary is not None:
+            summary = self._fingerprint_analysis_summary
+            key = "fingerprint_analysis_cancelled" if summary.get("cancelled") else "fingerprint_analysis_finished"
+            message = tr(
+                key,
+                self.language,
+                fingerprinted=summary.get("files_fingerprinted", 0),
+                reused=summary.get("files_reused", 0),
+                compared=summary.get("pairs_compared", 0),
+                errors=summary.get("file_errors", 0) + summary.get("pair_errors", 0),
+            )
+            self.status_label.setText(message)
+            self.analysis_log.appendPlainText(message)
+            logger.info(message)
+        self._fingerprint_analysis_summary = None
 
     def open_settings(self) -> None:
         dialog = SettingsDialog(self.settings, self.language, self)
@@ -754,6 +874,15 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._balance_file_columns)
 
     def closeEvent(self, event) -> None:
+        if self.fingerprint_worker and self.fingerprint_worker.isRunning():
+            self.fingerprint_worker.cancel()
+            if not self.fingerprint_worker.wait(5000):
+                QMessageBox.warning(
+                    self, tr("scanner_shutdown_title", self.language),
+                    tr("scanner_shutdown_message", self.language),
+                )
+                event.ignore()
+                return
         if self.candidate_worker and self.candidate_worker.isRunning():
             self.candidate_worker.cancel()
             if not self.candidate_worker.wait(5000):

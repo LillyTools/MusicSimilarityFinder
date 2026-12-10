@@ -207,6 +207,39 @@ class AudioIndexStoreTests(unittest.TestCase):
             )[0], 1)
             self.assertEqual(store.count_comparison_jobs(), 2)
 
+    def test_cache_invalidation_options_are_independent_and_preserve_cached_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            path = root / "cache.wav"
+            initial = store.upsert_audio_files([{
+                "path": str(path), "size": 100, "mtime_ns": 100,
+                "duration_seconds": 50.0,
+            }])[0]
+
+            size_change_ignored = store.upsert_audio_files([{
+                "path": str(path), "size": 200, "mtime_ns": 100,
+                "duration_seconds": 50.0,
+            }], recompute_when_size_changes=False, recompute_when_mtime_changes=True)[0]
+            self.assertEqual(size_change_ignored["file_revision"], initial["file_revision"])
+            self.assertEqual(store.get_record(path)["size_bytes"], 100)
+
+            mtime_change_detected = store.upsert_audio_files([{
+                "path": str(path), "size": 200, "mtime_ns": 200,
+                "duration_seconds": 50.0,
+            }], recompute_when_size_changes=False, recompute_when_mtime_changes=True)[0]
+            self.assertEqual(mtime_change_detected["file_revision"], initial["file_revision"] + 1)
+            self.assertEqual(store.get_record(path)["size_bytes"], 100)
+            self.assertEqual(store.get_record(path)["mtime_ns"], 200)
+
+            size_change_detected = store.upsert_audio_files([{
+                "path": str(path), "size": 250, "mtime_ns": 200,
+                "duration_seconds": 50.0,
+            }], recompute_when_size_changes=True, recompute_when_mtime_changes=False)[0]
+            self.assertEqual(size_change_detected["file_revision"], initial["file_revision"] + 2)
+            self.assertEqual(store.get_record(path)["size_bytes"], 250)
+            self.assertEqual(store.get_record(path)["mtime_ns"], 200)
+
     def test_cancellation_stops_pair_insertion(self):
         import threading
 

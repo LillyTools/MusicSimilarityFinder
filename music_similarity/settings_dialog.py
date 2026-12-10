@@ -73,7 +73,7 @@ class SettingsDialog(QDialog):
         analysis_layout = QVBoxLayout(analysis_page)
 
         cache_group = QGroupBox(tr("cache_group", language))
-        cache_group.setToolTip(tr("analysis_not_connected", language))
+        cache_group.setToolTip(tr("cache_settings_note", language))
         cache_form = QFormLayout(cache_group)
         self.recompute_size = QCheckBox(tr("recompute_size", language))
         self.recompute_size.setChecked(bool(settings["cache"]["recompute_when_size_changes"]))
