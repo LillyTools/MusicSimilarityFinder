@@ -119,6 +119,8 @@ class AudioDecoderTests(unittest.TestCase):
         self.assertEqual([block.samples.size for block in blocks], [4, 4, 2])
         self.assertEqual(metrics["decoder_packets"], 1)
         self.assertEqual(metrics["decoder_frames"], 5)
+        self.assertEqual(metrics["decoder_invalid_packets"], 0)
+        self.assertGreaterEqual(metrics["decoder_demux_seconds"], 0.0)
         self.assertEqual(metrics["decoder_samples"], 10)
         self.assertEqual(metrics["decoder_blocks"], 3)
         self.assertGreaterEqual(metrics["decoder_packet_decode_seconds"], 0.0)
