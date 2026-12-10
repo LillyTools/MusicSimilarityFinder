@@ -1,5 +1,6 @@
 # Desktop UI, metadata scan, and incremental audio decoding.
 PySide6-Essentials>=6.8,<7
+PySide6-Addons>=6.8,<7
 mutagen>=1.47,<2
 av>=12,<17
 numpy>=1.26,<3

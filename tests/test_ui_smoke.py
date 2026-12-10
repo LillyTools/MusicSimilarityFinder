@@ -47,6 +47,10 @@ class UiSmokeTests(unittest.TestCase):
             self.assertGreater(window.files_view.columnWidth(2), 0)
             self.assertGreater(window.files_view.columnWidth(3), 0)
             self.assertEqual(window.files_model.headers()[2], "Format")
+            self.assertTrue(window.play_a_button.isVisible())
+            self.assertTrue(window.play_b_button.isVisible())
+            self.assertTrue(window.playback_position_slider.isVisible())
+            self.assertIsNone(window.media_player, "Qt Multimedia player should initialize only when playback is requested")
             self.assertEqual(len(window.findChildren(QToolBar)), 1)
             toolbar_texts = [
                 action.text() for action in window.main_toolbar.actions()
@@ -58,6 +62,33 @@ class UiSmokeTests(unittest.TestCase):
             )
             self.assertEqual(window.other_button.text(), "More")
             self.assertFalse(window.menuBar().isVisible())
+            window.close()
+            self.app.processEvents()
+
+    def test_result_selection_updates_a_b_playback_labels(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window = MainWindow(settings, Path(temp_dir) / "settings.json")
+            window.show()
+            window.results_model.set_rows([{
+                "name_low": "Original.wav",
+                "path_low": str(Path(temp_dir) / "original.wav"),
+                "name_high": "Copy.mp3",
+                "path_high": str(Path(temp_dir) / "copy.mp3"),
+                "similarity_score": 0.8,
+                "coverage_low": 0.9,
+                "coverage_high": 0.88,
+                "matched_landmarks": 100,
+                "alignment_offset_seconds": 0.5,
+            }])
+            window.results_view.setCurrentIndex(window.results_model.index(0, 0))
+            self.app.processEvents()
+            self.assertIn("Original.wav", window.playback_selection_label.text())
+            self.assertIn("Copy.mp3", window.playback_selection_label.text())
+            self.assertTrue(window.play_a_button.isEnabled())
+            self.assertTrue(window.play_b_button.isEnabled())
+            self.assertIsNone(window.media_player)
             window.close()
             self.app.processEvents()
 

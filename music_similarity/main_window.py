@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
     QStatusBar, QTabWidget, QTableView, QTreeView, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget, QHeaderView, QPlainTextEdit, QToolBar, QMenu, QToolButton,
+    QGroupBox, QSlider,
 )
 
 from .i18n import resolve_language, tr
@@ -120,6 +121,10 @@ class MainWindow(QMainWindow):
         self.queueing_candidates = False
         self.analyzing_audio = False
         self._fingerprint_analysis_summary: dict | None = None
+        self.media_player = None
+        self.audio_output = None
+        self._playback_is_seeking = False
+        self._current_playback_side: str | None = None
         self._candidate_queue_result: tuple[int, int, bool] | None = None
         self.language = resolve_language(settings.get("ui", {}).get("language", "auto"))
         self.worker: ScanWorker | None = None
@@ -369,7 +374,53 @@ class MainWindow(QMainWindow):
         result_header.setStretchLastSection(False)
         result_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         result_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.results_view.selectionModel().currentRowChanged.connect(
+            self._on_result_current_changed
+        )
         layout.addWidget(self.results_view, 1)
+
+        playback_group = QGroupBox()
+        self.playback_group = playback_group
+        playback_layout = QVBoxLayout(playback_group)
+        self.playback_selection_label = QLabel()
+        self.playback_selection_label.setWordWrap(True)
+        playback_layout.addWidget(self.playback_selection_label)
+
+        playback_buttons = QHBoxLayout()
+        self.play_a_button = QPushButton()
+        self.play_b_button = QPushButton()
+        self.play_pause_button = QPushButton()
+        self.play_stop_button = QPushButton()
+        self.play_a_button.setEnabled(False)
+        self.play_b_button.setEnabled(False)
+        self.play_pause_button.setEnabled(False)
+        self.play_stop_button.setEnabled(False)
+        self.play_a_button.clicked.connect(lambda: self._play_result_side("A"))
+        self.play_b_button.clicked.connect(lambda: self._play_result_side("B"))
+        self.play_pause_button.clicked.connect(self._toggle_audio_playback)
+        self.play_stop_button.clicked.connect(self._stop_audio_playback)
+        playback_buttons.addWidget(self.play_a_button)
+        playback_buttons.addWidget(self.play_b_button)
+        playback_buttons.addWidget(self.play_pause_button)
+        playback_buttons.addWidget(self.play_stop_button)
+        playback_layout.addLayout(playback_buttons)
+
+        playback_seek_row = QHBoxLayout()
+        self.playback_position_slider = QSlider(Qt.Orientation.Horizontal)
+        self.playback_position_slider.setRange(0, 0)
+        self.playback_position_slider.setEnabled(False)
+        self.playback_position_slider.sliderPressed.connect(
+            self._on_playback_slider_pressed
+        )
+        self.playback_position_slider.sliderReleased.connect(
+            self._on_playback_slider_released
+        )
+        self.playback_time_label = QLabel("00:00 / 00:00")
+        self.playback_time_label.setMinimumWidth(110)
+        playback_seek_row.addWidget(self.playback_position_slider, 1)
+        playback_seek_row.addWidget(self.playback_time_label)
+        playback_layout.addLayout(playback_seek_row)
+        layout.addWidget(playback_group)
         return page
 
     def _create_analysis_tab(self) -> QWidget:
@@ -414,6 +465,16 @@ class MainWindow(QMainWindow):
         self.folder_list.setHeaderLabels([tr("target_folders", language)])
         self.file_heading.setText(tr("target_files", language))
         self.results_title.setText(tr("results_title", language))
+        self.playback_group.setTitle(tr("playback_group", language))
+        self.play_a_button.setText(tr("play_a", language))
+        self.play_b_button.setText(tr("play_b", language))
+        self.play_stop_button.setText(tr("play_stop", language))
+        self.playback_selection_label.setText(
+            tr("playback_select_result", language)
+            if self.results_view.currentIndex().row() < 0
+            else self.playback_selection_label.text()
+        )
+        self._update_playback_pause_button_text()
         self.results_model.set_language(language)
         result_count = self.results_model.rowCount()
         self.results_message.setText(
@@ -782,6 +843,177 @@ class MainWindow(QMainWindow):
         self.fingerprint_worker.failed.connect(self._on_fingerprint_failed)
         self.fingerprint_worker.finished.connect(self._on_fingerprint_worker_thread_finished)
         self.fingerprint_worker.start()
+
+
+
+    def _on_result_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        row_number = current.row()
+        record = self.results_model.record_at(row_number)
+        if record is None:
+            self.playback_selection_label.setText(
+                tr("playback_select_result", self.language)
+            )
+            self.playback_selection_label.setToolTip("")
+            self.play_a_button.setEnabled(False)
+            self.play_b_button.setEnabled(False)
+            return
+
+        name_a = str(record.get("name_low") or Path(str(record.get("path_low") or "")).name)
+        name_b = str(record.get("name_high") or Path(str(record.get("path_high") or "")).name)
+        self.playback_selection_label.setText(
+            tr("playback_selected_pair", self.language, a=name_a, b=name_b)
+        )
+        self.playback_selection_label.setToolTip(
+            f"A: {record.get('path_low', '')}\nB: {record.get('path_high', '')}"
+        )
+        self.play_a_button.setEnabled(bool(record.get("path_low")))
+        self.play_b_button.setEnabled(bool(record.get("path_high")))
+
+    def _ensure_audio_player(self) -> bool:
+        if self.media_player is not None:
+            return True
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+            self.audio_output = QAudioOutput(self)
+            self.audio_output.setVolume(0.85)
+            self.media_player = QMediaPlayer(self)
+            self.media_player.setAudioOutput(self.audio_output)
+            self.media_player.positionChanged.connect(self._on_playback_position_changed)
+            self.media_player.durationChanged.connect(self._on_playback_duration_changed)
+            self.media_player.playbackStateChanged.connect(
+                lambda _state: self._update_playback_pause_button_text()
+            )
+            self.media_player.errorOccurred.connect(self._on_playback_error)
+            return True
+        except Exception as exc:
+            logger.exception("Could not initialize Qt Multimedia playback")
+            self.statusBar().showMessage(
+                tr("playback_error", self.language, error=exc),
+                10000,
+            )
+            return False
+
+    def _play_result_side(self, side: str) -> None:
+        index = self.results_view.currentIndex()
+        record = self.results_model.record_at(index.row())
+        if record is None:
+            return
+        path_key = "path_low" if side == "A" else "path_high"
+        name_key = "name_low" if side == "A" else "name_high"
+        raw_path = str(record.get(path_key) or "")
+        if not raw_path:
+            return
+        audio_path = Path(raw_path)
+        if not audio_path.is_file():
+            self.statusBar().showMessage(
+                tr("playback_file_missing", self.language, path=raw_path),
+                7000,
+            )
+            return
+        if not self._ensure_audio_player():
+            return
+
+        source = QUrl.fromLocalFile(str(audio_path.resolve()))
+        if self.media_player.source() != source:
+            self.media_player.stop()
+            self.media_player.setSource(source)
+        self._current_playback_side = side
+        name = str(record.get(name_key) or audio_path.name)
+        self.playback_selection_label.setText(
+            tr("playback_now_playing", self.language, side=side, name=name)
+        )
+        self.media_player.play()
+        self.play_pause_button.setEnabled(True)
+        self.play_stop_button.setEnabled(True)
+
+    def _toggle_audio_playback(self) -> None:
+        if self.media_player is None:
+            return
+        from PySide6.QtMultimedia import QMediaPlayer
+
+        state = self.media_player.playbackState()
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self.media_player.pause()
+        elif state in (
+            QMediaPlayer.PlaybackState.PausedState,
+            QMediaPlayer.PlaybackState.StoppedState,
+        ):
+            self.media_player.play()
+        self._update_playback_pause_button_text()
+
+    def _stop_audio_playback(self) -> None:
+        if self.media_player is None:
+            return
+        self.media_player.stop()
+        self._current_playback_side = None
+        self.playback_position_slider.setValue(0)
+        self._update_playback_time_label(0, self.media_player.duration())
+        self._update_playback_pause_button_text()
+        self.play_pause_button.setEnabled(False)
+        self.play_stop_button.setEnabled(False)
+
+    def _on_playback_error(self, _error, message: str) -> None:
+        if message:
+            self.statusBar().showMessage(
+                tr("playback_error", self.language, error=message),
+                10000,
+            )
+            self.analysis_log.appendPlainText(
+                tr("playback_error", self.language, error=message)
+            )
+
+    def _on_playback_position_changed(self, position: int) -> None:
+        if not self._playback_is_seeking:
+            self.playback_position_slider.setValue(int(position))
+        duration = self.media_player.duration() if self.media_player is not None else 0
+        self._update_playback_time_label(position, duration)
+
+    def _on_playback_duration_changed(self, duration: int) -> None:
+        self.playback_position_slider.setRange(0, max(0, int(duration)))
+        self.playback_position_slider.setEnabled(duration > 0)
+        position = self.media_player.position() if self.media_player is not None else 0
+        self._update_playback_time_label(position, duration)
+
+    def _on_playback_slider_pressed(self) -> None:
+        self._playback_is_seeking = True
+
+    def _on_playback_slider_released(self) -> None:
+        self._playback_is_seeking = False
+        if self.media_player is not None and self.media_player.isSeekable():
+            self.media_player.setPosition(self.playback_position_slider.value())
+
+    def _update_playback_time_label(self, position: int, duration: int) -> None:
+        self.playback_time_label.setText(
+            f"{self._format_playback_time(position)} / {self._format_playback_time(duration)}"
+        )
+
+    @staticmethod
+    def _format_playback_time(milliseconds: int) -> str:
+        total_seconds = max(0, int(milliseconds)) // 1000
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
+
+    def _update_playback_pause_button_text(self) -> None:
+        if self.media_player is None:
+            self.play_pause_button.setText(tr("play_pause", self.language))
+            self.play_pause_button.setEnabled(False)
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+            is_paused = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+        except Exception:
+            is_paused = False
+        self.play_pause_button.setText(
+            tr("play_resume", self.language) if is_paused
+            else tr("play_pause", self.language)
+        )
+        self.play_pause_button.setEnabled(
+            self.media_player.playbackState() != self.media_player.PlaybackState.StoppedState
+        )
 
     def _on_fingerprint_progress(self, stage: str, processed: int, total: int) -> None:
         key = "fingerprint_progress" if stage == "fingerprint" else "comparison_progress"
