@@ -426,6 +426,37 @@ class AudioIndexStore:
                         in pending
                     ],
                 )
+                # A previous interrupted run may already have left a pending
+                # reservation under another filter version. Once this pair is
+                # known to be cached, retire the matching stale reservation too.
+                connection.executemany(
+                    """
+                    UPDATE comparison_jobs
+                    SET state = 'cancelled',
+                        error_message = 'Cached comparison result already exists',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE file_id_low = ? AND file_id_high = ?
+                        AND file_revision_low = ? AND file_revision_high = ?
+                        AND algorithm_version = ?
+                        AND state IN ('pending', 'failed')
+                        AND EXISTS (
+                            SELECT 1 FROM comparison_cache cached
+                            WHERE cached.file_id_low = comparison_jobs.file_id_low
+                                AND cached.file_id_high = comparison_jobs.file_id_high
+                                AND cached.file_revision_low = comparison_jobs.file_revision_low
+                                AND cached.file_revision_high = comparison_jobs.file_revision_high
+                                AND cached.fingerprint_version = ?
+                        )
+                    """,
+                    [
+                        (
+                            low_id, high_id, low_revision, high_revision,
+                            candidate_version, str(fingerprint_version),
+                        )
+                        for low_id, high_id, low_revision, high_revision, candidate_version
+                        in pending
+                    ],
+                )
             inserted += connection.total_changes - before
             pending.clear()
 
