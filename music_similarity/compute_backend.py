@@ -289,6 +289,79 @@ class CudaFftBackend:
                 "seconds": self._performance_seconds,
             }
 
+    def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
+        with self._execution_lock:
+            started = perf_counter()
+            try:
+                frames = np.ascontiguousarray(frame_batch, dtype=np.float32)
+                window_tensor = self.torch.as_tensor(
+                    np.asarray(window, dtype=np.float32),
+                    dtype=self.torch.float32,
+                    device=self.torch_device,
+                )
+                tensor = self.torch.from_numpy(frames).to(
+                    device=self.torch_device,
+                    dtype=self.torch.float32,
+                )
+                result = self.torch.abs(self.torch.fft.rfft(tensor * window_tensor, dim=1))
+                output = result.to(device="cpu").numpy()
+                self._performance_calls += 1
+                self._performance_frames += int(frames.shape[0])
+                return output
+            except Exception as exc:
+                raise ComputeBackendError(
+                    f"GPU FFT failed on {self.device}: {exc}"
+                ) from exc
+            finally:
+                # Includes host/device copies and synchronization as well as FFT.
+                self._performance_seconds += perf_counter() - started
+
+
+class OpenClFftBackend:
+    """Compute batched real FFTs on AMD/NVIDIA GPUs through PyOpenCL + VkFFT."""
+
+    def __init__(self, device: str, max_memory_mb: int = 0) -> None:
+        try:
+            import pyopencl as cl
+            import pyopencl.array as cl_array
+            from pyvkfft.fft import rfftn
+        except Exception as exc:
+            raise ComputeBackendError(
+                "The OpenCL FFT packages are unavailable. Run install_opencl.bat and restart."
+            ) from exc
+        self.cl_array = cl_array
+        self.rfftn = rfftn
+        self.device_id = str(device)
+        self._execution_lock = Lock()
+        self._performance_calls = 0
+        self._performance_frames = 0
+        self._performance_seconds = 0.0
+        try:
+            parts = self.device_id.split(":")
+            if len(parts) != 3 or parts[0] != "opencl":
+                raise ValueError(f"Invalid OpenCL device id: {self.device_id}")
+            platform_index, device_index = int(parts[1]), int(parts[2])
+            platform = cl.get_platforms()[platform_index]
+            devices = platform.get_devices(device_type=cl.device_type.GPU)
+            self.device = devices[device_index]
+            if not bool(getattr(self.device, "available", True)):
+                raise RuntimeError("The OpenCL device is not available.")
+            self.context = cl.Context(devices=[self.device])
+            self.queue = cl.CommandQueue(self.context)
+            self.device_name = str(self.device.name)
+            self.compute_units = int(getattr(self.device, "max_compute_units", 0) or 0)
+            self.max_memory_mb = max(0, int(max_memory_mb))
+            total_memory = int(getattr(self.device, "global_mem_size", 0) or 0)
+            if self.max_memory_mb and total_memory and self.max_memory_mb * 1024 * 1024 > total_memory:
+                logger.warning(
+                    "Configured memory limit exceeds reported OpenCL device memory; "
+                    "the FFT batch remains bounded by the application."
+                )
+        except Exception as exc:
+            raise ComputeBackendError(
+                f"Could not initialize OpenCL GPU {self.device_id}: {exc}"
+            ) from exc
+
     def performance_stats(self) -> dict[str, float | int]:
         """Return synchronized wall-time counters for this backend's FFT path."""
         with self._execution_lock:
