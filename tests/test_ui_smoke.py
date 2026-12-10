@@ -45,6 +45,14 @@ class UiSmokeTests(unittest.TestCase):
         dialog = SettingsDialog(settings, "en")
         for widget in dialog.controls:
             self.assertTrue(widget.toolTip(), widget.objectName() or type(widget).__name__)
+        self.assertEqual(dialog.min_similarity_percent.decimals(), 1)
+        self.assertAlmostEqual(dialog.min_similarity_percent.singleStep(), 0.1)
+        dialog.min_similarity_percent.setValue(83.4)
+        dialog.accept()
+        self.assertEqual(
+            dialog.values["comparison_filter"]["min_similarity_percent"],
+            83.4,
+        )
         dialog.close()
 
 
