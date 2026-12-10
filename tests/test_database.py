@@ -378,5 +378,78 @@ class AudioIndexStoreTests(unittest.TestCase):
             self.assertTrue(cancelled)
 
 
+    def test_remove_comparison_jobs_keeps_audio_files_indexed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "first.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "second.wav"), "duration_seconds": 20.5},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {"use_percent": False, "use_seconds": False, "combine": "AND"}
+            version = store.comparison_version(options, "test-fingerprint")
+            inserted, _, _ = store.enqueue_duration_candidates(
+                ids, options, fingerprint_version="test-fingerprint"
+            )
+            self.assertEqual(inserted, 1)
+            job = next(store.iter_pending_comparison_jobs(ids, candidate_version=version))
+            store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="test-fingerprint",
+                similarity_score=0.8,
+                coverage_low=0.9,
+                coverage_high=0.85,
+                matched_landmarks=50,
+                alignment_offset_seconds=0.0,
+            )
+            self.assertEqual(store.delete_comparison_jobs([job["comparison_id"]]), 1)
+            self.assertEqual(store.count_comparison_jobs(), 0)
+            self.assertEqual(store.count_comparison_results(), 0)
+            self.assertEqual(store.count_files(), 2)
+            self.assertIsNotNone(store.get_record(root / "first.wav"))
+
+    def test_delete_audio_files_by_paths_cascades_comparisons_but_keeps_other_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "first.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "second.wav"), "duration_seconds": 20.5},
+                {"path": str(root / "third.wav"), "duration_seconds": 21.0},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {"use_percent": False, "use_seconds": False, "combine": "AND"}
+            version = store.comparison_version(options, "test-fingerprint")
+            store.enqueue_duration_candidates(
+                ids[:2], options, fingerprint_version="test-fingerprint"
+            )
+            job = next(store.iter_pending_comparison_jobs(ids[:2], candidate_version=version))
+            store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="test-fingerprint",
+                similarity_score=0.8,
+                coverage_low=0.9,
+                coverage_high=0.85,
+                matched_landmarks=50,
+                alignment_offset_seconds=0.0,
+            )
+            removed_ids = store.delete_audio_files_by_paths([root / "first.wav"])
+            self.assertEqual(removed_ids, {ids[0]})
+            self.assertEqual(store.count_files(), 2)
+            self.assertEqual(store.count_comparison_jobs(), 0)
+            self.assertEqual(store.count_comparison_results(), 0)
+            self.assertIsNone(store.get_record(root / "first.wav"))
+            self.assertIsNotNone(store.get_record(root / "second.wav"))
+            self.assertIsNotNone(store.get_record(root / "third.wav"))
+
 if __name__ == "__main__":
     unittest.main()

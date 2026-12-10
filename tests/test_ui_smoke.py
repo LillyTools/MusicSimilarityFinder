@@ -7,11 +7,14 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QToolBar
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox, QToolBar
 
 from music_similarity.i18n import resolve_language, tr
 from music_similarity.main_window import MainWindow
@@ -183,6 +186,109 @@ class UiSmokeTests(unittest.TestCase):
             window.close()
             self.app.processEvents()
 
+
+
+    def test_space_marks_and_unmarks_selected_result_rows(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window = MainWindow(settings, Path(temp_dir) / "settings.json")
+            window.results_model.set_rows([{
+                "comparison_id": 1,
+                "name_low": "A.wav",
+                "path_low": str(Path(temp_dir) / "A.wav"),
+                "name_high": "B.wav",
+                "path_high": str(Path(temp_dir) / "B.wav"),
+            }])
+            window.results_view.selectRow(0)
+            QTest.keyClick(window.results_view, Qt.Key.Key_Space)
+            self.assertEqual(window.results_model.marked_count(), 1)
+            self.assertEqual(
+                window.results_model.data(
+                    window.results_model.index(0, 0),
+                    Qt.ItemDataRole.CheckStateRole,
+                ),
+                Qt.CheckState.Checked,
+            )
+            QTest.keyClick(window.results_view, Qt.Key.Key_Space)
+            self.assertEqual(window.results_model.marked_count(), 0)
+            window.close()
+            self.app.processEvents()
+
+    def test_remove_marked_result_keeps_audio_files(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            window = MainWindow(settings, root / "settings.json")
+            first, second = root / "first.wav", root / "second.wav"
+            indexed = window.index_store.upsert_audio_files([
+                {"path": str(first), "duration_seconds": 20.0},
+                {"path": str(second), "duration_seconds": 20.5},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {"use_percent": False, "use_seconds": False, "combine": "AND"}
+            version = window.index_store.comparison_version(options)
+            window.index_store.enqueue_duration_candidates(ids, options)
+            job = next(window.index_store.iter_pending_comparison_jobs(ids, candidate_version=version))
+            window.index_store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="spectral-landmark-exp1",
+                similarity_score=0.8,
+                coverage_low=0.9,
+                coverage_high=0.85,
+                matched_landmarks=50,
+                alignment_offset_seconds=0.0,
+            )
+            window.results_model.set_rows(window.index_store.list_comparison_results())
+            window.results_model.set_marked_rows([0], True)
+            window._remove_marked_results()
+            self.assertEqual(window.results_model.rowCount(), 0)
+            self.assertEqual(window.index_store.count_files(), 2)
+            self.assertEqual(window.index_store.count_comparison_jobs(), 0)
+            self.assertEqual(window.index_store.count_comparison_results(), 0)
+            window.close()
+            self.app.processEvents()
+
+    def test_delete_marked_audio_files_moves_unique_paths_to_trash(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            first, second = root / "first.wav", root / "second.wav"
+            first.write_bytes(b"audio-a")
+            second.write_bytes(b"audio-b")
+            window = MainWindow(settings, root / "settings.json")
+            window.index_store.upsert_audio_files([
+                {"path": str(first), "duration_seconds": 20.0},
+                {"path": str(second), "duration_seconds": 20.5},
+            ])
+            window.results_model.set_rows([{
+                "comparison_id": 5,
+                "name_low": first.name,
+                "path_low": str(first),
+                "name_high": second.name,
+                "path_high": str(second),
+            }])
+            window.results_model.set_marked_rows([0], True)
+            with patch(
+                "music_similarity.main_window.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ), patch(
+                "send2trash.send2trash",
+                side_effect=lambda path: Path(path).unlink(),
+            ):
+                window._delete_marked_audio_files()
+            self.assertFalse(first.exists())
+            self.assertFalse(second.exists())
+            self.assertEqual(window.index_store.count_files(), 0)
+            self.assertEqual(window.results_model.rowCount(), 0)
+            window.close()
+            self.app.processEvents()
 
 if __name__ == "__main__":
     unittest.main()

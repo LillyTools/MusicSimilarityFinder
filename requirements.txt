@@ -4,3 +4,5 @@ PySide6-Addons>=6.8,<7
 mutagen>=1.47,<2
 av>=19.0.2,<20
 numpy>=1.26,<3
+send2trash>=1.8,<3
+send2trash>=1.8,<3

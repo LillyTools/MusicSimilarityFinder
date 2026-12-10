@@ -716,7 +716,11 @@ class AudioIndexStore:
                     r.fingerprint_version,
                     r.review_status, r.reviewed_at, r.review_note,
                     low.name AS name_low, low.path AS path_low,
-                    high.name AS name_high, high.path AS path_high
+                    high.name AS name_high, high.path AS path_high,
+                    low.duration_seconds AS duration_low,
+                    high.duration_seconds AS duration_high,
+                    low.size_bytes AS size_low,
+                    high.size_bytes AS size_high
                 FROM comparison_results r
                 JOIN audio_files low ON low.file_id = r.file_id_low
                 JOIN audio_files high ON high.file_id = r.file_id_high
@@ -732,6 +736,52 @@ class AudioIndexStore:
             connection.close()
 
 
+
+    def delete_comparison_jobs(self, comparison_ids: Sequence[int]) -> int:
+        """Remove selected comparisons while keeping audio files and fingerprints."""
+        identifiers = sorted({int(value) for value in comparison_ids if int(value) > 0})
+        if not identifiers:
+            return 0
+        connection = self._connect()
+        deleted = 0
+        try:
+            with connection:
+                for offset in range(0, len(identifiers), 800):
+                    batch = identifiers[offset:offset + 800]
+                    placeholders = ",".join("?" for _ in batch)
+                    cursor = connection.execute(
+                        f"DELETE FROM comparison_jobs WHERE comparison_id IN ({placeholders})",
+                        batch,
+                    )
+                    deleted += max(0, int(cursor.rowcount))
+            return deleted
+        finally:
+            connection.close()
+
+    def delete_audio_files_by_paths(self, paths: Sequence[str | os.PathLike[str]]) -> set[int]:
+        """Delete indexed audio rows by path; FK cascades remove related jobs and fingerprints."""
+        canonical_paths = sorted({
+            self.canonical_path(path) for path in paths if os.fspath(path).strip()
+        })
+        if not canonical_paths:
+            return set()
+        connection = self._connect()
+        removed_ids: set[int] = set()
+        try:
+            with connection:
+                for canonical in canonical_paths:
+                    row = connection.execute(
+                        "SELECT file_id FROM audio_files WHERE canonical_path = ?",
+                        (canonical,),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    file_id = int(row["file_id"])
+                    connection.execute("DELETE FROM audio_files WHERE file_id = ?", (file_id,))
+                    removed_ids.add(file_id)
+            return removed_ids
+        finally:
+            connection.close()
 
     def set_comparison_review_status(
         self, comparison_id: int, review_status: str, *, note: str | None = None

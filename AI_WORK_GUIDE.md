@@ -1065,3 +1065,14 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Only `same_recording` and `different_recording` are used as positive/negative labels. `hold` and `unreviewed` rows are counted but excluded. Invalid labels, non-finite scores, or scores outside 0..1 are input errors.
 - Metrics include TP, FP, TN, FN, precision, recall, specificity, F1, accuracy, false-positive rate, and false-negative rate. The rule is score >= threshold => predicted positive.
 - Do not automatically select a production threshold from this sweep. Report sample counts and dataset coverage; inspect false positives and false negatives with listening review before any classification policy is proposed.
+
+
+## 31. Similarity-style comparison results and deletion behavior
+
+- The Results tab is table-first. Each row is one comparison pair, not an automatically confirmed duplicate group. Columns show File A/B, experimental audio-content score, directional coverage A/B, duration A/B, file size A/B (display only), matched landmarks, alignment offset, and manual review status. Do not add a tag-similarity column or use tags in matching.
+- ComparisonResultsModel exposes an independent in-memory mark checkbox through CheckStateRole. Checkboxes and the Space key toggle marked rows. Marks are transient UI state and reset when results are refreshed.
+- The context menu supports mark/unmark selected, unmark all, invert marks, remove marked comparisons from the result list, and move marked original audio files to the OS trash.
+- Result-list removal deletes only the selected comparison_jobs rows. Foreign-key cascade removes their comparison result rows; audio_files and audio_fingerprints remain intact. A future scan may schedule the same pair again.
+- Actual deletion deduplicates paths across marked pairs and calls send2trash; never use Path.unlink for the application action. After successful moves (or paths already missing), delete corresponding audio_files rows via AudioIndexStore.delete_audio_files_by_paths. Foreign-key cascade removes associated jobs/results and fingerprints, including other comparisons involving those files. Update the in-memory file and result models plus _scanned_file_ids.
+- Refuse actual file deletion while scanning, candidate scheduling, or fingerprint analysis is active. Confirm the unique file count before calling send2trash. Report per-file failures and clean index rows only for files successfully moved or already absent.
+- README.md is the end-user manual. Keep implementation architecture, module contracts, and test details in this AI guide.

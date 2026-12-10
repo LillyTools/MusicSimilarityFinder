@@ -111,6 +111,19 @@ class FolderDropList(QTreeWidget):
             event.ignore()
 
 
+class CheckableResultsTableView(QTableView):
+    """Table view that toggles selected row marks with the Space key."""
+
+    mark_toggle_requested = Signal()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.mark_toggle_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: dict, settings_path: Path) -> None:
         super().__init__()
@@ -370,23 +383,60 @@ class MainWindow(QMainWindow):
         self.results_message.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.results_message.setWordWrap(True)
         layout.addWidget(self.results_message)
+
         self.results_model = ComparisonResultsModel(parent=self, language=self.language)
-        self.results_view = QTableView()
+        self.results_view = CheckableResultsTableView()
         self.results_view.setModel(self.results_model)
         self.results_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.results_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.results_view.setAlternatingRowColors(True)
         self.results_view.setSortingEnabled(False)
+        self.results_view.setWordWrap(False)
+        self.results_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.results_view.customContextMenuRequested.connect(self._show_results_context_menu)
+        self.results_view.mark_toggle_requested.connect(self._toggle_selected_result_marks)
         self.results_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.results_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         result_header = self.results_view.horizontalHeader()
         result_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         result_header.setStretchLastSection(False)
-        result_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         result_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        result_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for column, width in {
+            0: 48, 3: 105, 4: 95, 5: 95, 6: 130, 7: 150, 8: 105, 9: 115, 10: 135,
+        }.items():
+            self.results_view.setColumnWidth(column, width)
+        self.results_view.verticalHeader().setDefaultSectionSize(25)
         self.results_view.selectionModel().currentRowChanged.connect(
             self._on_result_current_changed
         )
-        layout.addWidget(self.results_view, 1)
+        self.results_model.dataChanged.connect(self._update_marked_actions)
+        self.results_model.modelReset.connect(self._update_marked_actions)
+        self.results_model.rowsRemoved.connect(self._update_marked_actions)
+        self.results_model.rowsRemoved.connect(self._update_results_count_display)
+        self.results_model.modelReset.connect(self._update_results_count_display)
+
+        table_panel = QWidget()
+        table_layout = QVBoxLayout(table_panel)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        result_actions = QHBoxLayout()
+        self.results_marked_label = QLabel()
+        result_actions.addWidget(self.results_marked_label, 1)
+        self.remove_marked_button = QPushButton()
+        self.remove_marked_button.clicked.connect(self._remove_marked_results)
+        self.delete_marked_files_button = QPushButton()
+        self.delete_marked_files_button.clicked.connect(self._delete_marked_audio_files)
+        result_actions.addWidget(self.remove_marked_button)
+        result_actions.addWidget(self.delete_marked_files_button)
+        table_layout.addLayout(result_actions)
+        table_layout.addWidget(self.results_view, 1)
+
+        detail_panel = QWidget()
+        detail_layout = QHBoxLayout(detail_panel)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        left_detail = QWidget()
+        left_layout = QVBoxLayout(left_detail)
+        left_layout.setContentsMargins(0, 0, 0, 0)
 
         review_group = QGroupBox()
         self.review_group = review_group
@@ -403,10 +453,8 @@ class MainWindow(QMainWindow):
         self.review_hold_button.clicked.connect(lambda: self._set_selected_review_status("hold"))
         self.review_reset_button.clicked.connect(lambda: self._set_selected_review_status("unreviewed"))
         for button in (
-            self.review_same_button,
-            self.review_different_button,
-            self.review_hold_button,
-            self.review_reset_button,
+            self.review_same_button, self.review_different_button,
+            self.review_hold_button, self.review_reset_button,
         ):
             button.setEnabled(False)
             review_buttons.addWidget(button)
@@ -418,7 +466,7 @@ class MainWindow(QMainWindow):
         self.review_export_button.clicked.connect(self._export_reviewed_labels)
         review_export_row.addWidget(self.review_export_button)
         review_layout.addLayout(review_export_row)
-        layout.addWidget(review_group)
+        left_layout.addWidget(review_group)
 
         playback_group = QGroupBox()
         self.playback_group = playback_group
@@ -426,50 +474,54 @@ class MainWindow(QMainWindow):
         self.playback_selection_label = QLabel()
         self.playback_selection_label.setWordWrap(True)
         playback_layout.addWidget(self.playback_selection_label)
-
         playback_buttons = QHBoxLayout()
         self.play_a_button = QPushButton()
         self.play_b_button = QPushButton()
         self.play_pause_button = QPushButton()
         self.play_stop_button = QPushButton()
-        self.play_a_button.setEnabled(False)
-        self.play_b_button.setEnabled(False)
-        self.play_pause_button.setEnabled(False)
-        self.play_stop_button.setEnabled(False)
+        for button in (self.play_a_button, self.play_b_button, self.play_pause_button, self.play_stop_button):
+            button.setEnabled(False)
+            playback_buttons.addWidget(button)
         self.play_a_button.clicked.connect(lambda: self._play_result_side("A"))
         self.play_b_button.clicked.connect(lambda: self._play_result_side("B"))
         self.play_pause_button.clicked.connect(self._toggle_audio_playback)
         self.play_stop_button.clicked.connect(self._stop_audio_playback)
-        playback_buttons.addWidget(self.play_a_button)
-        playback_buttons.addWidget(self.play_b_button)
-        playback_buttons.addWidget(self.play_pause_button)
-        playback_buttons.addWidget(self.play_stop_button)
         playback_layout.addLayout(playback_buttons)
-
         playback_seek_row = QHBoxLayout()
         self.playback_position_slider = QSlider(Qt.Orientation.Horizontal)
         self.playback_position_slider.setRange(0, 0)
         self.playback_position_slider.setEnabled(False)
-        self.playback_position_slider.sliderPressed.connect(
-            self._on_playback_slider_pressed
-        )
-        self.playback_position_slider.sliderReleased.connect(
-            self._on_playback_slider_released
-        )
+        self.playback_position_slider.sliderPressed.connect(self._on_playback_slider_pressed)
+        self.playback_position_slider.sliderReleased.connect(self._on_playback_slider_released)
         self.playback_time_label = QLabel("00:00 / 00:00")
         self.playback_time_label.setMinimumWidth(110)
         playback_seek_row.addWidget(self.playback_position_slider, 1)
         playback_seek_row.addWidget(self.playback_time_label)
         playback_layout.addLayout(playback_seek_row)
-        layout.addWidget(playback_group)
+        left_layout.addWidget(playback_group)
+        left_layout.addStretch(1)
 
         self.fingerprint_plot_title = QLabel()
-        layout.addWidget(self.fingerprint_plot_title)
         self.fingerprint_plot = FingerprintPlotWidget()
-        self.fingerprint_plot.setMinimumHeight(220)
-        self.fingerprint_plot.setMaximumHeight(380)
+        self.fingerprint_plot.setMinimumHeight(170)
+        self.fingerprint_plot.setMaximumHeight(250)
         self.fingerprint_plot.set_message(tr("fingerprint_plot_select_hint", self.language))
-        layout.addWidget(self.fingerprint_plot)
+        plot_panel = QWidget()
+        plot_layout = QVBoxLayout(plot_panel)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        plot_layout.addWidget(self.fingerprint_plot_title)
+        plot_layout.addWidget(self.fingerprint_plot, 1)
+        detail_layout.addWidget(left_detail, 2)
+        detail_layout.addWidget(plot_panel, 3)
+
+        self.results_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.results_splitter.addWidget(table_panel)
+        self.results_splitter.addWidget(detail_panel)
+        self.results_splitter.setStretchFactor(0, 4)
+        self.results_splitter.setStretchFactor(1, 2)
+        self.results_splitter.setSizes([560, 250])
+        layout.addWidget(self.results_splitter, 1)
+        self._update_marked_actions()
         return page
 
     def _create_analysis_tab(self) -> QWidget:
@@ -514,6 +566,11 @@ class MainWindow(QMainWindow):
         self.folder_list.setHeaderLabels([tr("target_folders", language)])
         self.file_heading.setText(tr("target_files", language))
         self.results_title.setText(tr("results_title", language))
+        self.results_marked_label.setText(
+            tr("results_marked_count", language, count=self.results_model.marked_count())
+        )
+        self.remove_marked_button.setText(tr("results_remove_marked", language))
+        self.delete_marked_files_button.setText(tr("results_delete_marked_files", language))
         self.review_group.setTitle(tr("review_group", language))
         self.review_same_button.setText(tr("review_mark_same", language))
         self.review_different_button.setText(tr("review_mark_different", language))
@@ -535,16 +592,8 @@ class MainWindow(QMainWindow):
         )
         self._update_playback_pause_button_text()
         self.results_model.set_language(language)
-        result_count = self.results_model.rowCount()
-        self.results_message.setText(
-            tr("fingerprint_results_note", language, count=result_count)
-            if result_count else tr("results_not_ready", language)
-        )
-        self.tabs.setTabText(
-            1,
-            tr("tab_results_count", language, count=result_count)
-            if result_count else tr("tab_results", language),
-        )
+        self._update_results_count_display()
+        self._update_marked_actions()
         self.analysis_title.setText(tr("analysis_title", language))
         self.analysis_log.setPlaceholderText(tr("analysis_placeholder", language))
         self.folder_list.setToolTip(tr("folder_drop_tooltip", language))
@@ -1034,6 +1083,163 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self.review_export_button.setEnabled(self.index_store is not None)
+
+    def _update_marked_actions(self, *_args) -> None:
+        if not hasattr(self, "results_model") or not hasattr(self, "results_marked_label"):
+            return
+        count = self.results_model.marked_count()
+        self.results_marked_label.setText(
+            tr("results_marked_count", self.language, count=count)
+        )
+        enabled = count > 0 and self.index_store is not None
+        self.remove_marked_button.setEnabled(enabled)
+        busy = self.scanning or self.queueing_candidates or self.analyzing_audio
+        self.delete_marked_files_button.setEnabled(enabled and not busy)
+
+    def _update_results_count_display(self, *_args) -> None:
+        count = self.results_model.rowCount()
+        self.results_message.setText(
+            tr("fingerprint_results_note", self.language, count=count)
+            if count else tr("results_not_ready", self.language)
+        )
+        self.tabs.setTabText(
+            1,
+            tr("tab_results_count", self.language, count=count)
+            if count else tr("tab_results", self.language),
+        )
+
+    def _toggle_selected_result_marks(self) -> None:
+        rows = [item.row() for item in self.results_view.selectionModel().selectedRows()]
+        if not rows and self.results_view.currentIndex().isValid():
+            rows = [self.results_view.currentIndex().row()]
+        self.results_model.toggle_rows(rows)
+
+    def _show_results_context_menu(self, position) -> None:
+        index = self.results_view.indexAt(position)
+        if index.isValid():
+            selected = {item.row() for item in self.results_view.selectionModel().selectedRows()}
+            if index.row() not in selected:
+                self.results_view.selectRow(index.row())
+        selected_rows = [item.row() for item in self.results_view.selectionModel().selectedRows()]
+        selected_records = [self.results_model.record_at(row) for row in selected_rows]
+        all_marked = bool(selected_records) and all(
+            item and item.get("_marked", False) for item in selected_records
+        )
+        menu = QMenu(self)
+        toggle = menu.addAction(
+            tr("results_unmark_selected", self.language)
+            if all_marked else tr("results_mark_toggle", self.language)
+        )
+        toggle.triggered.connect(self._toggle_selected_result_marks)
+        unmark = menu.addAction(tr("results_unmark_all", self.language))
+        unmark.triggered.connect(self.results_model.unmark_all)
+        invert = menu.addAction(tr("results_invert_marks", self.language))
+        invert.triggered.connect(self.results_model.invert_marks)
+        menu.addSeparator()
+        marked_count = self.results_model.marked_count()
+        remove = menu.addAction(tr("results_remove_marked", self.language))
+        remove.setEnabled(marked_count > 0 and self.index_store is not None)
+        remove.triggered.connect(self._remove_marked_results)
+        delete = menu.addAction(tr("results_delete_marked_files", self.language))
+        busy = self.scanning or self.queueing_candidates or self.analyzing_audio
+        delete.setEnabled(marked_count > 0 and self.index_store is not None and not busy)
+        delete.triggered.connect(self._delete_marked_audio_files)
+        menu.exec(self.results_view.viewport().mapToGlobal(position))
+
+    def _remove_marked_results(self) -> None:
+        if self.index_store is None:
+            return
+        ids = self.results_model.marked_comparison_ids()
+        if not ids:
+            self.statusBar().showMessage(tr("results_no_marked", self.language), 4000)
+            return
+        try:
+            self.index_store.delete_comparison_jobs(ids)
+            removed = self.results_model.remove_comparison_ids(ids)
+        except Exception as exc:
+            logger.exception("Could not remove marked comparison results")
+            self.statusBar().showMessage(
+                tr("results_remove_error", self.language, error=exc), 10000
+            )
+            return
+        self._selected_comparison_id = None
+        self._pending_fingerprint_preview = None
+        self.statusBar().showMessage(
+            tr("results_remove_done", self.language, count=removed), 6000
+        )
+
+    def _delete_marked_audio_files(self) -> None:
+        if self.index_store is None:
+            return
+        if self.scanning or self.queueing_candidates or self.analyzing_audio:
+            self.statusBar().showMessage(tr("delete_files_busy", self.language), 7000)
+            return
+        rows = self.results_model.marked_rows()
+        if not rows:
+            self.statusBar().showMessage(tr("results_no_marked", self.language), 4000)
+            return
+        paths = sorted({
+            str(row.get(key) or "")
+            for row in rows
+            for key in ("path_low", "path_high")
+            if row.get(key)
+        })
+        if not paths:
+            return
+        answer = QMessageBox.question(
+            self,
+            tr("delete_files_confirm_title", self.language),
+            tr("delete_files_confirm", self.language, count=len(paths)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            from send2trash import send2trash
+        except ImportError as exc:
+            self.statusBar().showMessage(
+                tr("delete_files_error", self.language, error=exc), 10000
+            )
+            return
+
+        moved: list[str] = []
+        failed: list[tuple[str, str]] = []
+        for raw_path in paths:
+            try:
+                candidate = Path(raw_path)
+                if candidate.exists():
+                    send2trash(str(candidate))
+                moved.append(raw_path)
+            except Exception as exc:
+                failed.append((raw_path, str(exc)))
+                logger.exception("Could not move file to Recycle Bin: %s", raw_path)
+
+        if moved:
+            try:
+                removed_ids = self.index_store.delete_audio_files_by_paths(moved)
+            except Exception as exc:
+                logger.exception("Could not clear deleted audio files from the index")
+                self.statusBar().showMessage(
+                    tr("delete_files_error", self.language, error=exc), 10000
+                )
+                return
+            self._scanned_file_ids.difference_update(removed_ids)
+            self.results_model.remove_for_paths(moved)
+            self.files_model.remove_paths(moved)
+            self._update_folder_count()
+
+        self._selected_comparison_id = None
+        self._pending_fingerprint_preview = None
+        self.statusBar().showMessage(
+            tr("delete_files_done", self.language, deleted=len(moved), failed=len(failed)),
+            10000,
+        )
+        if failed:
+            self.analysis_log.appendPlainText(
+                "
+".join(f"{path}: {error}" for path, error in failed)
+            )
 
     def _set_selected_review_status(self, status: str) -> None:
         row_index = self.results_view.currentIndex().row()
