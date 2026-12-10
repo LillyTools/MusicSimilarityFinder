@@ -978,45 +978,19 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 
 ### 다음 구현 우선순위
 
-1. 실제 Windows에서 폴더 탭 오른쪽 파일 표 표시와 PyAV 디코더를 확인한다.
+1. 실제 Windows에서 오른쪽 파일 표, 저장된 SQLite 인덱스, 일시정지/취소 및 PyAV 설치를 확인한다.
 2. 동일 녹음 양성/다른 녹음 음성 데이터셋을 마련하고 CPU 오디오 지문 후보를 검증한다.
-3. SQLite 파일 인덱스와 버전이 포함된 오디오 특징 캐시를 구현한다.
-4. 현재 구현한 bounded queue와 MemoryBudget을 GUI 분석 작업자에 연결하고 일시정지/재개/취소 및 실패 복구를 통합한다.
-5. 재생시간 후보 필터, canonical pair key, SQLite UNIQUE 비교 예약 큐를 구현한다.
-6. 정밀 비교, 전체 녹음 coverage 검증, 그룹 생성 및 검토 UI를 구현한다.
-7. CPU 병렬 처리 최적화 후 GPU/멀티 GPU를 단계적으로 연결한다.
+3. 버전이 포함된 오디오 특징 캐시와 실제 파일 크기/수정시간 재검사 정책을 구현한다.
+4. 현재 구현한 스트리밍 디코더, MemoryBudget, bounded queue를 특징 추출 worker에 통합한다.
+5. 예약된 후보 쌍에 대해 오디오 지문 정밀 비교 및 전체 녹음 coverage 확인을 구현한다.
+6. 신뢰도 검증을 거쳐 결과 그룹 생성, 결과 탭, A/B 재생 및 지문 시각화를 연결한다.
+7. CPU 병렬 처리 최적화 후 GPU/멀티 GPU를 단계적으로 연결.NaN
 
-새 AI는 오디오 지문 알고리즘이나 GPU 백엔드를 검증 없이 구현 완료로 간주하지 않는다. 실제 Windows 실행 및 장치 검증 여부를 보고한다.
+## 21. SQLite 파일 인덱스 및 비교 후보 예약 계약
 
-
-
-## 18. UI 현행 개선 사항
-
-- 폴더 트리, 검색 대상 폴더 목록 및 메인 창의 drag-and-drop은 로컬 폴더 URL만 받아들인다. 파일은 폴더 대상에 추가하지 않는다.
-- 운영체제 로캘 자동 감지를 기본으로 하며 한국어/영어 수동 선택을 제공한다. 새 UI 문자열은 i18n.py의 한국어/영어 문자열 사전에 모두 추가한다.
-- 상단은 한 줄 명령 도구 모음만 사용한다. 검사 시작/일시정지/중지, 구분선, 설정/프로그램 정보/기타 순서로 배치하며 별도의 메뉴바나 우측 도구 모음은 만들지 않는다.
-- 설정창의 모든 체크박스, 콤보박스, 수치 입력 및 관련 그룹에는 상세 툴팁을 제공한다. 각 툴팁은 기능, 계산 의미, 적용 시점 및 미구현 상태 여부를 사실대로 설명한다.
-- 파일 목록 열은 파일명과 폴더 경로를 남은 가용 너비의 기본 50:50으로 나누고, 사용자가 직접 드래그 조절할 수 있게 한다. 사용자가 변경한 비율은 설정에 저장한다.
-- 형식 열 폭은 5글자, 재생시간 열은 HH:MM:SS 8글자 기준으로 고정한다.
-- UI 텍스트 변경 시 한국어와 영어 양쪽 번역을 같이 추가한다.
-
-
-
-## 19. 스트리밍 디코더 구현 현황
-
-- `music_similarity/audio_decoder.py`는 PyAV/FFmpeg를 사용해 오디오 스트림을 점진적으로 디코딩하고 mono float32 블록을 yield한다.
-- 전체 PCM을 누적하지 않는다. 프레임 단위 결과를 설정한 최대 블록 크기로 나누며, 프레임이 더 작으면 작은 블록을 그대로 반환한다.
-- 기본 리샘플링은 22,050 Hz이며, `block_seconds`는 초 단위 상한이다.
-- 이 모듈은 선택적으로 MemoryBudget을 받아 디코딩 프레임 및 반환 블록의 RAM 예약을 수행한다. 소비자는 각 AudioBlock을 처리한 뒤 release() 또는 with 문으로 해제한다.
-- GUI 작업 큐와 파일 메타데이터 DB에는 아직 연결되지 않았으며, FFmpeg/PyAV 내부 네이티브 버퍼 사용량을 완전히 제한하는 것은 아니다.
-- 이 단계는 디코더 기반일 뿐, fingerprint 알고리즘의 유사도/정확도를 주장하지 않는다.
-
-
-## 20. RAM 예산과 bounded queue 구현 계약
-
-- `music_similarity/memory_budget.py`: Windows GlobalMemoryStatusEx 또는 POSIX sysconf를 통해 가용 RAM을 감지한다. 자동 예산은 가용 RAM의 일부만 사용하고 여유분을 남기며, 직접 지정은 MB 단위 입력을 바이트로 변환한다.
-- MemoryBudget은 모든 동시 작업자가 공유하는 단일 예산이다. reserve는 RAM이 확보될 때까지 대기하고 timeout/cancel_event를 지원한다. 요청 하나가 전체 한도보다 크면 기다리지 않고 MemoryBudgetExceeded를 발생시킨다.
-- MemoryReservation은 idempotent release와 context manager를 지원한다. 소비자가 데이터를 더 이상 사용하지 않는 시점에 해제해야 한다.
-- `music_similarity/bounded_queue.py`: 유한 용량의 thread-safe 큐다. put은 큐가 가득 차면 back-pressure로 대기한다. close는 새 입력을 막되 이미 들어간 작업은 기본적으로 drain한다. 폐기 옵션을 쓸 때는 미처리 작업 수를 함께 조정한다.
-- 오디오 디코더는 선택적 MemoryBudget 연결을 지원한다. 출력 AudioBlock은 소비 후 명시적으로 release해야 한다. 네이티브 디코더 내부 메모리는 이 예약 계층이 직접 계측/제어하지 않는다.
-- 현재 모듈과 WAV fixture 단위 테스트는 구현되었지만 GUI의 일시정지/재개/중지, 다중 작업자, DB writer와 통합된 분석 파이프라인은 아직 구현되지 않았다.
+- `music_similarity/database.py`는 `audio_index.sqlite3`에 영구 파일 카탈로그와 비교 후보 예약을 저장한다. 정규화 실제 경로에 UNIQUE 제약을 두고 안정적인 정수 `file_id`를 반환한다.
+- 카탈로그는 경로/이름/확장자/크기/수정 시간(ns)/재생시간/샘플레이트/채널 및 `file_revision`만 저장한다. 태그를 읽거나 일치 판단에 사용하지 않는다. 파일 크기는 유사도 기준이 아니다.
+- 크기, mtime, duration, sample rate, channels 중 저장값이 바뀌면 `file_revision`을 증가시킨다. 이전 revision의 pending 비교 후보는 `cancelled` 상태로 바꾼다. 동일 크기와 동일 mtime인데 내용이 바뀐 예외까지 감지한다고 주장하지 않는다.
+- 후보 쌍은 현재 스캔된 file_id에 대해서만 생성한다. `generate_candidate_pairs()`를 순회해 최대 500행 단위로 SQLite INSERT OR IGNORE한다. Python에서 전체 후보 쌍을 list로 만들지 않는다.
+- 키는 `(min(file_id_a,file_id_b), max(...), revision_low, revision_high, candidate_version)`이다. candidate_version에는 duration filter 값이 포함된다. 이 테이블은 후보 예약일 뿐 실제 유사도 계산 결과가 아니다.
+- CandidateQueueWorker는 QThread에서 실행하고 pause/resume/cancel을 지원한다. 향후 특징 추출 worker와 결과 저장기는 SQLite 연결을 공유하지 말고 스레드/작업별 연결을 연다.
