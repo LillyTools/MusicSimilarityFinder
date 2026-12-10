@@ -1237,8 +1237,7 @@ class MainWindow(QMainWindow):
         )
         if failed:
             self.analysis_log.appendPlainText(
-                "
-".join(f"{path}: {error}" for path, error in failed)
+                "\n".join(f"{path}: {error}" for path, error in failed)
             )
 
     def _set_selected_review_status(self, status: str) -> None:
