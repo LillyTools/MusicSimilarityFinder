@@ -8,7 +8,15 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from .audio_decoder import iter_audio_blocks
+from .audio_fingerprint import (
+    FINGERPRINT_VERSION,
+    AudioFingerprint,
+    compare_audio_fingerprints,
+    extract_audio_fingerprint,
+)
 from .database import AudioIndexStore
+from .memory_budget import MemoryBudget
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +71,211 @@ class CandidateQueueWorker(QThread):
                 cancel_event=self._cancelled,
                 progress_callback=lambda processed, new: self.progress.emit(processed, new),
                 checkpoint_callback=self._checkpoint,
+                fingerprint_version=FINGERPRINT_VERSION,
             )
             self.completed.emit(inserted, considered, cancelled)
         except Exception as exc:
             logger.exception("Could not create duration-qualified comparison candidates")
             self.failed.emit(str(exc))
             self.completed.emit(0, 0, True)
+
+
+class FingerprintComparisonWorker(QThread):
+    """Extract cached landmarks and score all pending pairs for the scan scope."""
+
+    progress = Signal(str, int, int)
+    completed = Signal(dict, list)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        database_path: str | Path,
+        file_ids: list[int],
+        duration_settings: dict[str, Any],
+        memory_settings: dict[str, Any],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.database_path = Path(database_path)
+        self.file_ids = list(file_ids)
+        self.duration_settings = dict(duration_settings)
+        self.memory_settings = dict(memory_settings)
+        self._cancelled = Event()
+        self._pause_condition = Condition()
+        self._paused = False
+
+    def pause(self) -> None:
+        with self._pause_condition:
+            self._paused = True
+
+    def resume(self) -> None:
+        with self._pause_condition:
+            self._paused = False
+            self._pause_condition.notify_all()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        self.resume()
+
+    def _checkpoint(self) -> bool:
+        with self._pause_condition:
+            while self._paused and not self._cancelled.is_set():
+                self._pause_condition.wait(timeout=0.25)
+        return not self._cancelled.is_set()
+
+    def _load_cached_fingerprint(
+        self,
+        store: AudioIndexStore,
+        file_id: int,
+        file_revision: int,
+    ) -> AudioFingerprint | None:
+        cached = store.load_fingerprint(
+            file_id=file_id,
+            file_revision=file_revision,
+            algorithm_version=FINGERPRINT_VERSION,
+        )
+        if cached is None:
+            return None
+        return AudioFingerprint.from_bytes(
+            cached["payload"],
+            frame_count=cached["frame_count"],
+            sample_rate=cached["sample_rate"],
+            hop_size=cached["hop_size"],
+            algorithm_version=FINGERPRINT_VERSION,
+        )
+
+    def run(self) -> None:
+        summary = {
+            "files_total": 0,
+            "files_fingerprinted": 0,
+            "files_reused": 0,
+            "file_errors": 0,
+            "pairs_total": 0,
+            "pairs_compared": 0,
+            "pair_errors": 0,
+            "cancelled": False,
+        }
+        try:
+            store = AudioIndexStore(self.database_path)
+            candidate_version = store.comparison_version(
+                self.duration_settings,
+                FINGERPRINT_VERSION,
+            )
+            files = store.list_pending_fingerprint_files(
+                self.file_ids,
+                candidate_version=candidate_version,
+                fingerprint_version=FINGERPRINT_VERSION,
+            )
+            summary["files_total"] = len(files)
+            budget = MemoryBudget.from_settings(self.memory_settings)
+            block_seconds = float(self.memory_settings.get("audio_block_seconds", 10.0))
+            failed_files: dict[int, str] = {}
+
+            for index, record in enumerate(files, start=1):
+                if not self._checkpoint():
+                    summary["cancelled"] = True
+                    break
+                try:
+                    blocks = iter_audio_blocks(
+                        record["path"],
+                        sample_rate=FINGERPRINT_VERSION and 22_050,
+                        block_seconds=block_seconds,
+                        memory_budget=budget,
+                        cancel_event=self._cancelled,
+                    )
+                    fingerprint = extract_audio_fingerprint(
+                        blocks,
+                        sample_rate=22_050,
+                        memory_budget=budget,
+                        cancel_event=self._cancelled,
+                    )
+                    if self._cancelled.is_set():
+                        summary["cancelled"] = True
+                        break
+                    store.save_fingerprint(
+                        file_id=int(record["file_id"]),
+                        file_revision=int(record["file_revision"]),
+                        algorithm_version=FINGERPRINT_VERSION,
+                        frame_count=fingerprint.frame_count,
+                        sample_rate=fingerprint.sample_rate,
+                        hop_size=fingerprint.hop_size,
+                        landmark_count=fingerprint.landmark_count,
+                        payload=fingerprint.to_bytes(),
+                    )
+                    summary["files_fingerprinted"] += 1
+                except Exception as exc:
+                    failed_files[int(record["file_id"])] = str(exc)
+                    summary["file_errors"] += 1
+                    logger.exception("Fingerprint extraction failed for %s", record["path"])
+                self.progress.emit("fingerprint", index, len(files))
+
+            if not summary["cancelled"]:
+                summary["pairs_total"] = store.count_pending_comparison_jobs(
+                    self.file_ids,
+                    candidate_version=candidate_version,
+                )
+                cache: dict[tuple[int, int], AudioFingerprint] = {}
+                for index, job in enumerate(
+                    store.iter_pending_comparison_jobs(
+                        self.file_ids,
+                        candidate_version=candidate_version,
+                        batch_size=128,
+                    ),
+                    start=1,
+                ):
+                    if not self._checkpoint():
+                        summary["cancelled"] = True
+                        break
+                    try:
+                        low_key = (int(job["file_id_low"]), int(job["file_revision_low"]))
+                        high_key = (int(job["file_id_high"]), int(job["file_revision_high"]))
+                        if low_key in failed_files:
+                            raise RuntimeError("First audio file could not be fingerprinted: " + failed_files[low_key[0]])
+                        if high_key in failed_files:
+                            raise RuntimeError("Second audio file could not be fingerprinted: " + failed_files[high_key[0]])
+
+                        if low_key not in cache:
+                            value = self._load_cached_fingerprint(store, *low_key)
+                            if value is None:
+                                raise RuntimeError("Fingerprint cache missing for first file")
+                            cache[low_key] = value
+                        if high_key not in cache:
+                            value = self._load_cached_fingerprint(store, *high_key)
+                            if value is None:
+                                raise RuntimeError("Fingerprint cache missing for second file")
+                            cache[high_key] = value
+
+                        comparison = compare_audio_fingerprints(
+                            cache[low_key],
+                            cache[high_key],
+                        )
+                        store.save_comparison_result(
+                            comparison_id=int(job["comparison_id"]),
+                            file_id_low=low_key[0],
+                            file_id_high=high_key[0],
+                            file_revision_low=low_key[1],
+                            file_revision_high=high_key[1],
+                            fingerprint_version=FINGERPRINT_VERSION,
+                            similarity_score=comparison.similarity_score,
+                            coverage_low=comparison.coverage_a,
+                            coverage_high=comparison.coverage_b,
+                            matched_landmarks=comparison.matched_landmarks,
+                            alignment_offset_seconds=comparison.alignment_offset_seconds,
+                        )
+                        summary["pairs_compared"] += 1
+                    except Exception as exc:
+                        store.fail_comparison_job(int(job["comparison_id"]), str(exc))
+                        summary["pair_errors"] += 1
+                        logger.exception("Fingerprint pair comparison failed for job %s", job["comparison_id"])
+                    if len(cache) > 8:
+                        cache.pop(next(iter(cache)))
+                    self.progress.emit("comparison", index, int(summary["pairs_total"]))
+
+            summary["cancelled"] = bool(summary["cancelled"] or self._cancelled.is_set())
+            results = store.list_comparison_results(limit=2000)
+            self.completed.emit(summary, results)
+        except Exception as exc:
+            logger.exception("Fingerprint analysis pipeline failed")
+            self.failed.emit(str(exc))
+            summary["cancelled"] = bool(self._cancelled.is_set())
+            self.completed.emit(summary, [])

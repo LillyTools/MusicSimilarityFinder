@@ -109,6 +109,104 @@ class AudioIndexStoreTests(unittest.TestCase):
             self.assertEqual(store.enqueue_duration_candidates(ids, changed)[0], 1)
             self.assertEqual(store.count_comparison_jobs(), 2)
 
+    def test_fingerprint_cache_is_revision_and_algorithm_versioned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            row = store.upsert_audio_files([{
+                "path": str(root / "song.wav"),
+                "size": 100,
+                "mtime_ns": 1,
+                "duration_seconds": 10.0,
+            }])[0]
+            store.save_fingerprint(
+                file_id=row["file_id"],
+                file_revision=row["file_revision"],
+                algorithm_version="test-v1",
+                frame_count=12,
+                sample_rate=22050,
+                hop_size=512,
+                landmark_count=2,
+                payload=b"two-landmark-payload",
+            )
+            cached = store.load_fingerprint(
+                file_id=row["file_id"],
+                file_revision=row["file_revision"],
+                algorithm_version="test-v1",
+            )
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached["payload"], b"two-landmark-payload")
+            self.assertIsNone(store.load_fingerprint(
+                file_id=row["file_id"],
+                file_revision=row["file_revision"],
+                algorithm_version="test-v2",
+            ))
+
+    def test_comparison_results_complete_the_job_and_are_queryable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "a.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "b.wav"), "duration_seconds": 20.5},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            inserted, _, _ = store.enqueue_duration_candidates(ids, options)
+            self.assertEqual(inserted, 1)
+            jobs = list(store.iter_pending_comparison_jobs(
+                ids,
+                candidate_version=store.comparison_version(options),
+            ))
+            self.assertEqual(len(jobs), 1)
+            job = jobs[0]
+            store.save_comparison_result(
+                comparison_id=job["comparison_id"],
+                file_id_low=job["file_id_low"],
+                file_id_high=job["file_id_high"],
+                file_revision_low=job["file_revision_low"],
+                file_revision_high=job["file_revision_high"],
+                fingerprint_version="test-fp-v1",
+                similarity_score=0.8,
+                coverage_low=0.75,
+                coverage_high=0.85,
+                matched_landmarks=120,
+                alignment_offset_seconds=0.25,
+            )
+            self.assertEqual(store.count_comparison_jobs("completed"), 1)
+            self.assertEqual(store.count_comparison_results(), 1)
+            results = store.list_comparison_results()
+            self.assertEqual(results[0]["name_low"], "a.wav")
+            self.assertAlmostEqual(results[0]["similarity_score"], 0.8)
+
+    def test_candidate_reservations_change_when_fingerprint_version_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AudioIndexStore(root / "audio_index.sqlite3")
+            indexed = store.upsert_audio_files([
+                {"path": str(root / "a.wav"), "duration_seconds": 20.0},
+                {"path": str(root / "b.wav"), "duration_seconds": 20.5},
+            ])
+            ids = [row["file_id"] for row in indexed]
+            options = {
+                "use_percent": False,
+                "use_seconds": True,
+                "max_seconds": 1.0,
+                "combine": "AND",
+            }
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, options, fingerprint_version="fingerprint-v1"
+            )[0], 1)
+            self.assertEqual(store.enqueue_duration_candidates(
+                ids, options, fingerprint_version="fingerprint-v2"
+            )[0], 1)
+            self.assertEqual(store.count_comparison_jobs(), 2)
+
     def test_cancellation_stops_pair_insertion(self):
         import threading
 
