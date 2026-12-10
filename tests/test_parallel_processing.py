@@ -31,10 +31,20 @@ class ParallelWorkerResolutionTests(unittest.TestCase):
         self.assertEqual(
             resolve_cpu_worker_count(
                 {"enabled": True, "cpu_workers": 16, "io_workers": 16},
-                256 * 1024 * 1024,
+                1024 * 1024 * 1024,
                 cpu_count=16,
             ),
             4,
+        )
+
+    def test_small_ram_budget_keeps_one_process(self):
+        self.assertEqual(
+            resolve_cpu_worker_count(
+                {"enabled": True, "cpu_workers": 8, "io_workers": 8},
+                256 * 1024 * 1024,
+                cpu_count=16,
+            ),
+            1,
         )
 
     def test_disabled_parallel_processing_is_single_worker(self):

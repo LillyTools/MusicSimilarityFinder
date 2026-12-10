@@ -1093,7 +1093,7 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 ## 33. CPU multi-process fingerprint extraction
 
 - Performance settings parallel.enabled, parallel.cpu_workers, and parallel.io_workers are connected to file-level fingerprint extraction.
-- resolve_cpu_worker_count() limits the effective process count by available CPUs, CPU worker setting, concurrent file-read setting, and RAM budget. Auto mode uses up to 8 processes. A conservative 64 MiB per-worker reservation floor prevents the automatic scheduler from starting more file workers than the configured RAM budget can reasonably support.
+- resolve_cpu_worker_count() limits the effective process count by available CPUs, CPU worker setting, concurrent file-read setting, and RAM budget. Auto mode uses up to 8 processes. A conservative 256 MiB per-worker reservation floor prevents the automatic scheduler from starting more file workers than the configured RAM budget can reasonably support.
 - With more than one effective worker, use ProcessPoolExecutor with the spawn multiprocessing context. The process initializer installs a shared multiprocessing cancellation event. Each process owns a local MemoryBudget equal to the pipeline RAM limit divided by the number of workers.
 - With one effective worker, run the same file task in a single ThreadPoolExecutor thread to avoid process startup overhead.
 - Submit no more than one pending file per worker. The parent analysis thread consumes completed fingerprints and performs all SQLite writes serially; child processes must never receive or share the parent's SQLite connection.
@@ -1126,3 +1126,10 @@ Windows에서 프로그램을 처음 준비할 때는 저장소 루트의 `insta
 - Cancellation propagates through a shared multiprocessing event. Pause stops job submission; in-flight comparisons may finish before pause/cancel completes.
 - If either input file failed fingerprint extraction, mark the associated comparison job failed in the parent without scheduling it.
 - GPU FFT mode still uses CPU process workers for pairwise comparisons. GPU compute currently applies to a single selected CUDA device for the FFT stage only.
+
+
+## 36. Conservative CPU process memory admission
+
+- The minimum RAM budget assigned per file-analysis process is 256 MiB. Effective process count remains capped by available CPUs, CPU/IO settings, and total configured pipeline RAM.
+- This is a conservative scheduling heuristic, not a hard cap on complete process RSS. Native PyAV/FFmpeg, NumPy, Python runtime, Qt imports, OS caches, and allocator overhead are outside the MemoryBudget accounting.
+- Keep regression tests for both a 1 GiB budget (four workers if CPU and I/O allow) and a 256 MiB budget (one worker).
