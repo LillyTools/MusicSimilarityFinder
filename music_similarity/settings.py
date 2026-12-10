@@ -129,9 +129,40 @@ def load_settings() -> tuple[dict[str, Any], Path]:
         except (TypeError, ValueError):
             settings["memory"]["max_ram_mb"] = DEFAULT_SETTINGS["memory"]["max_ram_mb"]
         try:
-            settings["memory"]["audio_block_seconds"] = min(120.0, max(1.0, float(settings["memory"]["audio_block_seconds"])))
+            block_seconds = float(settings["memory"]["audio_block_seconds"])
+            if not (block_seconds == block_seconds and block_seconds not in (float("inf"), float("-inf"))):
+                raise ValueError("Invalid audio block duration")
+            settings["memory"]["audio_block_seconds"] = min(120.0, max(1.0, block_seconds))
         except (TypeError, ValueError):
             settings["memory"]["audio_block_seconds"] = DEFAULT_SETTINGS["memory"]["audio_block_seconds"]
+
+        if not isinstance(settings["parallel"].get("enabled"), bool):
+            settings["parallel"]["enabled"] = DEFAULT_SETTINGS["parallel"]["enabled"]
+        for key in ("cpu_workers", "io_workers"):
+            worker_count = settings["parallel"].get(key, "auto")
+            if worker_count != "auto":
+                try:
+                    settings["parallel"][key] = min(128, max(1, int(worker_count)))
+                except (TypeError, ValueError):
+                    settings["parallel"][key] = "auto"
+
+        if settings["compute"].get("mode") not in ("auto", "cpu", "manual"):
+            settings["compute"]["mode"] = "auto"
+        if not isinstance(settings["compute"].get("selected_devices"), list):
+            settings["compute"]["selected_devices"] = []
+        if not isinstance(settings["compute"].get("allow_cpu_fallback"), bool):
+            settings["compute"]["allow_cpu_fallback"] = True
+
+        for key, default in (("window_width", 1280), ("window_height", 820)):
+            try:
+                settings["ui"][key] = min(8192, max(640, int(settings["ui"].get(key, default))))
+            except (TypeError, ValueError):
+                settings["ui"][key] = default
+        try:
+            settings["ui"]["last_tab"] = min(2, max(0, int(settings["ui"].get("last_tab", 0))))
+        except (TypeError, ValueError):
+            settings["ui"]["last_tab"] = 0
+
         return settings, settings_path
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         backup = settings_path.with_suffix(".json.broken")

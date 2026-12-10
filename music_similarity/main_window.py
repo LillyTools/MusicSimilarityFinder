@@ -229,7 +229,6 @@ class MainWindow(QMainWindow):
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(0, Qt.CheckState.Checked)
         if not os.path.isdir(absolute):
-            item.setForeground(0, Qt.GlobalColor.gray)
             item.setToolTip(0, "폴더에 접근할 수 없습니다. 연결 후 다시 사용할 수 있습니다.")
         self.folder_list.addTopLevelItem(item)
         self._update_folder_count()
