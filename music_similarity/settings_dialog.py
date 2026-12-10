@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from .i18n import tr
-from .compute_backend import list_cuda_devices
+from .compute_backend import list_compute_devices
 
 
 class SettingsDialog(QDialog):
@@ -192,6 +192,7 @@ class SettingsDialog(QDialog):
         self.compute_mode.addItem(tr("compute_auto", language), "auto")
         self.compute_mode.addItem(tr("compute_cpu", language), "cpu")
         self.compute_mode.addItem(tr("compute_cuda", language), "cuda")
+        self.compute_mode.addItem(tr("compute_opencl", language), "opencl")
         current_mode = str(settings["compute"].get("mode", "auto"))
         if current_mode == "manual":
             current_mode = "cuda"
@@ -199,10 +200,16 @@ class SettingsDialog(QDialog):
         self.compute_mode.setToolTip(tr("compute_mode_tip", language))
 
         self.compute_device = QComboBox()
-        devices, device_status = list_cuda_devices()
+        devices, device_status = list_compute_devices()
         for device in devices:
             memory_gb = device["total_memory"] / (1024 ** 3)
-            label = f'{device["device"]} · {device["name"]} · {memory_gb:.1f} GB · SM {device["capability"]}'
+            backend_name = str(device.get("backend_name", "GPU"))
+            capability = str(device.get("capability", ""))
+            capability_label = f" · {capability}" if capability else ""
+            label = (
+                f'{backend_name} · {device["device"]} · {device["name"]}'
+                f' · {memory_gb:.1f} GB{capability_label}'
+            )
             self.compute_device.addItem(label, device["device"])
         selected_devices = settings["compute"].get("selected_devices", [])
         selected_device = str(selected_devices[0]) if selected_devices else ""
@@ -212,7 +219,7 @@ class SettingsDialog(QDialog):
                 selected_device,
             )
         if self.compute_device.count() == 0:
-            self.compute_device.addItem(tr("compute_no_cuda_devices", language), "")
+            self.compute_device.addItem(tr("compute_no_gpu_devices", language), "")
         self.compute_device.setCurrentIndex(max(0, self.compute_device.findData(selected_device)))
         self.compute_device.setToolTip(tr("compute_device_tip", language))
 
@@ -235,7 +242,7 @@ class SettingsDialog(QDialog):
         compute_form.addRow(self.allow_cpu_fallback)
         performance_layout.addWidget(compute_group)
         self.compute_mode.currentIndexChanged.connect(
-            lambda _index: self.compute_device.setEnabled(self.compute_mode.currentData() == "cuda")
+            lambda _index: self.compute_device.setEnabled(self.compute_mode.currentData() in ("cuda", "opencl"))
         )
         self.compute_device.setEnabled(self.compute_mode.currentData() == "cuda")
         performance_layout.addWidget(compute_status)

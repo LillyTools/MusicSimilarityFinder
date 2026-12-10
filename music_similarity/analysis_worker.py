@@ -130,9 +130,13 @@ def _fingerprint_file_task(
         try:
             fingerprint = extract_for_device(actual_device)
         except ComputeBackendError as exc:
-            if not actual_device.startswith("cuda") or not allow_cpu_fallback or event.is_set():
+            if actual_device == "cpu" or not allow_cpu_fallback or event.is_set():
                 raise
-            logger.warning("CUDA fingerprint extraction failed for %s; retrying on CPU: %s", record["path"], exc)
+            logger.warning(
+                "GPU fingerprint extraction failed for %s; retrying on CPU: %s",
+                record["path"],
+                exc,
+            )
             fingerprint = extract_for_device("cpu")
             actual_device = "cpu"
         if event.is_set():
@@ -476,7 +480,7 @@ class FingerprintComparisonWorker(QThread):
             compute_device = resolve_compute_device(self.compute_settings)
             gpu_memory_mb = int(self.compute_settings.get("max_vram_mb", 0) or 0)
             allow_cpu_fallback = bool(self.compute_settings.get("allow_cpu_fallback", True))
-            worker_count = 1 if compute_device.startswith("cuda") else resolve_cpu_worker_count(
+            worker_count = 1 if compute_device != "cpu" else resolve_cpu_worker_count(
                 self.parallel_settings,
                 budget.limit_bytes,
             )

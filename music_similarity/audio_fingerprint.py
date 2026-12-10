@@ -16,7 +16,7 @@ from typing import Iterable
 import numpy as np
 
 from .memory_budget import MemoryBudget, MemoryReservation
-from .compute_backend import CudaFftBackend
+from .compute_backend import CudaFftBackend, OpenClFftBackend
 
 FINGERPRINT_VERSION = "spectral-landmark-exp1"
 DEFAULT_SAMPLE_RATE = 22_050
@@ -166,10 +166,18 @@ def extract_audio_fingerprint(
         raise ValueError("max_frequency_hz must be below the Nyquist frequency")
 
     window = np.hanning(fft_size).astype(np.float32)
-    fft_backend = CudaFftBackend(
-        str(compute_device),
-        max_memory_mb=int(gpu_memory_mb),
-    ) if str(compute_device).startswith("cuda") else None
+    if str(compute_device).startswith("cuda"):
+        fft_backend = CudaFftBackend(
+            str(compute_device),
+            max_memory_mb=int(gpu_memory_mb),
+        )
+    elif str(compute_device).startswith("opencl:"):
+        fft_backend = OpenClFftBackend(
+            str(compute_device),
+            max_memory_mb=int(gpu_memory_mb),
+        )
+    else:
+        fft_backend = None
     min_bin = max(2, int(round(35.0 * fft_size / sample_rate)))
     max_bin = min(fft_size // 2 - 1, int(max_frequency_hz * fft_size / sample_rate))
 

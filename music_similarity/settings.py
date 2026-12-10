@@ -155,7 +155,7 @@ def load_settings() -> tuple[dict[str, Any], Path]:
 
         if settings["compute"].get("mode") == "manual":
             settings["compute"]["mode"] = "cuda"
-        if settings["compute"].get("mode") not in ("auto", "cpu", "cuda"):
+        if settings["compute"].get("mode") not in ("auto", "cpu", "cuda", "opencl"):
             settings["compute"]["mode"] = "auto"
         if not isinstance(settings["compute"].get("selected_devices"), list):
             settings["compute"]["selected_devices"] = []
