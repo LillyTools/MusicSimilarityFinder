@@ -51,6 +51,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "device_selection_version": 0,
         "allow_cpu_fallback": True,
         "max_vram_mb": 0,
+        "opencl_queues": 2,
     },
     "ui": {
         "window_width": 1280,
@@ -174,6 +175,13 @@ def load_settings() -> tuple[dict[str, Any], Path]:
             settings["compute"]["max_vram_mb"] = min(262144, max(0, int(settings["compute"].get("max_vram_mb", 0))))
         except (TypeError, ValueError):
             settings["compute"]["max_vram_mb"] = 0
+        try:
+            settings["compute"]["opencl_queues"] = min(
+                4,
+                max(1, int(settings["compute"].get("opencl_queues", 2))),
+            )
+        except (TypeError, ValueError):
+            settings["compute"]["opencl_queues"] = DEFAULT_SETTINGS["compute"]["opencl_queues"]
 
         for key, default in (("window_width", 1280), ("window_height", 820)):
             try:
