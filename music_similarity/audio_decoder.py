@@ -190,7 +190,15 @@ def iter_audio_blocks(
             decoded_frame_count = 0
             # Decode packets individually so one damaged MP3/AAC packet does not
             # abort the entire file. Subsequent packets may still be recoverable.
-            for packet in container.demux(audio_stream):
+            packet_iterator = iter(container.demux(audio_stream))
+            while True:
+                demux_started = perf_counter()
+                try:
+                    packet = next(packet_iterator)
+                except StopIteration:
+                    _add_metric(metrics, "decoder_demux_seconds", perf_counter() - demux_started)
+                    break
+                _add_metric(metrics, "decoder_demux_seconds", perf_counter() - demux_started)
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 decode_started = perf_counter()
@@ -198,6 +206,7 @@ def iter_audio_blocks(
                     decoded_frames = packet.decode()
                 except av.error.InvalidDataError as exc:
                     _add_metric(metrics, "decoder_packet_decode_seconds", perf_counter() - decode_started)
+                    _add_metric(metrics, "decoder_packets", 1)
                     _add_metric(metrics, "decoder_invalid_packets", 1)
                     invalid_packets += 1
                     logger.warning(
