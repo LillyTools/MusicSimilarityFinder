@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from threading import Lock
+from threading import Lock, local
 from time import perf_counter
 from typing import Any
 
@@ -246,6 +246,11 @@ class CudaFftBackend:
         self._performance_calls = 0
         self._performance_frames = 0
         self._performance_seconds = 0.0
+        self._performance_attempts = 0
+        self._performance_failures = 0
+        self._performance_attempted_frames = 0
+        self._performance_lock_wait_seconds = 0.0
+        self._last_call = local()
         try:
             if not torch.cuda.is_available():
                 raise RuntimeError("torch.cuda.is_available() returned false")
@@ -287,34 +292,62 @@ class CudaFftBackend:
                 "calls": self._performance_calls,
                 "frames": self._performance_frames,
                 "seconds": self._performance_seconds,
+                "service_seconds": self._performance_seconds,
+                "attempts": self._performance_attempts,
+                "failures": self._performance_failures,
+                "attempted_frames": self._performance_attempted_frames,
+                "lock_wait_seconds": self._performance_lock_wait_seconds,
             }
 
+    def last_call_stats(self) -> dict[str, float | int | bool]:
+        """Return this thread's most recent FFT call timing, without cross-thread races."""
+        return dict(getattr(self._last_call, "value", {}))
+
     def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
-        with self._execution_lock:
-            started = perf_counter()
-            try:
-                frames = np.ascontiguousarray(frame_batch, dtype=np.float32)
-                window_tensor = self.torch.as_tensor(
-                    np.asarray(window, dtype=np.float32),
-                    dtype=self.torch.float32,
-                    device=self.torch_device,
-                )
-                tensor = self.torch.from_numpy(frames).to(
-                    device=self.torch_device,
-                    dtype=self.torch.float32,
-                )
-                result = self.torch.abs(self.torch.fft.rfft(tensor * window_tensor, dim=1))
-                output = result.to(device="cpu").numpy()
-                self._performance_calls += 1
-                self._performance_frames += int(frames.shape[0])
-                return output
-            except Exception as exc:
-                raise ComputeBackendError(
-                    f"GPU FFT failed on {self.device}: {exc}"
-                ) from exc
-            finally:
-                # Includes host/device copies and synchronization as well as FFT.
-                self._performance_seconds += perf_counter() - started
+        attempted_frames = int(getattr(frame_batch, "shape", (0,))[0] or 0)
+        wait_started = perf_counter()
+        self._execution_lock.acquire()
+        lock_wait_seconds = perf_counter() - wait_started
+        service_started = perf_counter()
+        succeeded = False
+        try:
+            frames = np.ascontiguousarray(frame_batch, dtype=np.float32)
+            window_tensor = self.torch.as_tensor(
+                np.asarray(window, dtype=np.float32),
+                dtype=self.torch.float32,
+                device=self.torch_device,
+            )
+            tensor = self.torch.from_numpy(frames).to(
+                device=self.torch_device,
+                dtype=self.torch.float32,
+            )
+            result = self.torch.abs(self.torch.fft.rfft(tensor * window_tensor, dim=1))
+            output = result.to(device="cpu").numpy()
+            self._performance_calls += 1
+            self._performance_frames += int(frames.shape[0])
+            succeeded = True
+            return output
+        except Exception as exc:
+            raise ComputeBackendError(
+                f"GPU FFT failed on {self.device}: {exc}"
+            ) from exc
+        finally:
+            # Service time includes host/device copies, FFT execution and readback;
+            # lock wait is measured separately before entering the shared queue.
+            service_seconds = perf_counter() - service_started
+            self._performance_attempts += 1
+            self._performance_attempted_frames += attempted_frames
+            self._performance_lock_wait_seconds += lock_wait_seconds
+            self._performance_seconds += service_seconds
+            if not succeeded:
+                self._performance_failures += 1
+            self._last_call.value = {
+                "lock_wait_seconds": lock_wait_seconds,
+                "service_seconds": service_seconds,
+                "attempted_frames": attempted_frames,
+                "success": succeeded,
+            }
+            self._execution_lock.release()
 
 
 class OpenClFftBackend:
@@ -336,6 +369,11 @@ class OpenClFftBackend:
         self._performance_calls = 0
         self._performance_frames = 0
         self._performance_seconds = 0.0
+        self._performance_attempts = 0
+        self._performance_failures = 0
+        self._performance_attempted_frames = 0
+        self._performance_lock_wait_seconds = 0.0
+        self._last_call = local()
         try:
             parts = self.device_id.split(":")
             if len(parts) != 3 or parts[0] != "opencl":
@@ -369,36 +407,64 @@ class OpenClFftBackend:
                 "calls": self._performance_calls,
                 "frames": self._performance_frames,
                 "seconds": self._performance_seconds,
+                "service_seconds": self._performance_seconds,
+                "attempts": self._performance_attempts,
+                "failures": self._performance_failures,
+                "attempted_frames": self._performance_attempted_frames,
+                "lock_wait_seconds": self._performance_lock_wait_seconds,
             }
+
+    def last_call_stats(self) -> dict[str, float | int | bool]:
+        """Return this thread's most recent FFT call timing, without cross-thread races."""
+        return dict(getattr(self._last_call, "value", {}))
 
     def magnitudes(self, frame_batch: np.ndarray, window: np.ndarray) -> np.ndarray:
         # PyOpenCL command queues and VkFFT plans are shared by file threads.
         # Keep host/device transfers and execution ordered on this one queue.
-        with self._execution_lock:
-            started = perf_counter()
-            try:
-                frames = np.ascontiguousarray(
-                    np.asarray(frame_batch, dtype=np.float32)
-                    * np.asarray(window, dtype=np.float32)[None, :],
-                    dtype=np.float32,
-                )
-                device_frames = self.cl_array.to_device(self.queue, frames)
-                transformed = self.rfftn(
-                    device_frames,
-                    ndim=1,
-                    norm=1,
-                    cl_queue=self.queue,
-                )
-                self.queue.finish()
-                spectrum = transformed.get(queue=self.queue)
-                output = np.abs(spectrum).astype(np.float32, copy=False)
-                self._performance_calls += 1
-                self._performance_frames += int(frames.shape[0])
-                return output
-            except Exception as exc:
-                raise ComputeBackendError(
-                    f"OpenCL FFT failed on {self.device_id}: {exc}"
-                ) from exc
-            finally:
-                # Includes host/device copies, VkFFT queue execution and readback.
-                self._performance_seconds += perf_counter() - started
+        attempted_frames = int(getattr(frame_batch, "shape", (0,))[0] or 0)
+        wait_started = perf_counter()
+        self._execution_lock.acquire()
+        lock_wait_seconds = perf_counter() - wait_started
+        service_started = perf_counter()
+        succeeded = False
+        try:
+            frames = np.ascontiguousarray(
+                np.asarray(frame_batch, dtype=np.float32)
+                * np.asarray(window, dtype=np.float32)[None, :],
+                dtype=np.float32,
+            )
+            device_frames = self.cl_array.to_device(self.queue, frames)
+            transformed = self.rfftn(
+                device_frames,
+                ndim=1,
+                norm=1,
+                cl_queue=self.queue,
+            )
+            self.queue.finish()
+            spectrum = transformed.get(queue=self.queue)
+            output = np.abs(spectrum).astype(np.float32, copy=False)
+            self._performance_calls += 1
+            self._performance_frames += int(frames.shape[0])
+            succeeded = True
+            return output
+        except Exception as exc:
+            raise ComputeBackendError(
+                f"OpenCL FFT failed on {self.device_id}: {exc}"
+            ) from exc
+        finally:
+            # Service time includes host/device copies, VkFFT queue execution and
+            # readback; lock contention is measured independently.
+            service_seconds = perf_counter() - service_started
+            self._performance_attempts += 1
+            self._performance_attempted_frames += attempted_frames
+            self._performance_lock_wait_seconds += lock_wait_seconds
+            self._performance_seconds += service_seconds
+            if not succeeded:
+                self._performance_failures += 1
+            self._last_call.value = {
+                "lock_wait_seconds": lock_wait_seconds,
+                "service_seconds": service_seconds,
+                "attempted_frames": attempted_frames,
+                "success": succeeded,
+            }
+            self._execution_lock.release()
