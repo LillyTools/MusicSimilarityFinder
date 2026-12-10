@@ -345,14 +345,20 @@ def _fingerprint_file_task(
 
     decoder_metrics: dict[str, float | int] = {}
     fingerprint_metrics: dict[str, float | int] = {}
+    attempts: list[dict[str, Any]] = []
     task_started = perf_counter()
 
     def extract_for_device(device: str) -> AudioFingerprint:
         nonlocal decoder_metrics, fingerprint_metrics
-        # A CPU retry starts a fresh measurement so failed GPU work is not
-        # mixed into the metrics for the successful extraction.
         decoder_metrics = {}
         fingerprint_metrics = {}
+        attempt = {
+            "compute_device": str(device),
+            "decoder_metrics": decoder_metrics,
+            "fingerprint_metrics": fingerprint_metrics,
+            "completed": False,
+        }
+        attempts.append(attempt)
         budget = MemoryBudget(max(1, int(memory_budget_bytes)))
         blocks = _iter_bounded_audio_blocks(
             record["path"],
@@ -362,7 +368,7 @@ def _fingerprint_file_task(
             cancel_event=event,
             metrics=decoder_metrics,
         )
-        return extract_audio_fingerprint(
+        fingerprint = extract_audio_fingerprint(
             blocks,
             sample_rate=DEFAULT_SAMPLE_RATE,
             memory_budget=budget,
@@ -374,6 +380,8 @@ def _fingerprint_file_task(
             ),
             metrics=fingerprint_metrics,
         )
+        attempt["completed"] = True
+        return fingerprint
 
     try:
         actual_device = str(compute_device)
@@ -390,7 +398,13 @@ def _fingerprint_file_task(
             fingerprint = extract_for_device("cpu")
             actual_device = "cpu"
         if event.is_set():
-            return {"file_id": file_id, "file_revision": file_revision, "cancelled": True}
+            return {
+                "file_id": file_id,
+                "file_revision": file_revision,
+                "attempts": attempts,
+                "task_wall_seconds": perf_counter() - task_started,
+                "cancelled": True,
+            }
         return {
             "file_id": file_id,
             "file_revision": file_revision,
@@ -398,6 +412,7 @@ def _fingerprint_file_task(
             "compute_device": actual_device,
             "decoder_metrics": decoder_metrics,
             "fingerprint_metrics": fingerprint_metrics,
+            "attempts": attempts,
             "task_wall_seconds": perf_counter() - task_started,
             "cancelled": False,
         }
@@ -407,6 +422,7 @@ def _fingerprint_file_task(
             "file_revision": file_revision,
             "decoder_metrics": decoder_metrics,
             "fingerprint_metrics": fingerprint_metrics,
+            "attempts": attempts,
             "task_wall_seconds": perf_counter() - task_started,
             "error": f"{type(exc).__name__}: {exc}",
             "cancelled": False,
@@ -846,9 +862,15 @@ class FingerprintComparisonWorker(QThread):
                 gpu_stage_started = perf_counter()
                 decoder_metrics_total: dict[str, float | int] = {}
                 fingerprint_metrics_total: dict[str, float | int] = {}
+                decoder_work_metrics_total: dict[str, float | int] = {}
+                fingerprint_work_metrics_total: dict[str, float | int] = {}
+                gpu_fingerprint_work_metrics_total: dict[str, float | int] = {}
                 fingerprint_profile_files = 0
+                fingerprint_profile_attempts = 0
                 fingerprint_task_wall_seconds = 0.0
                 database_write_seconds = 0.0
+                gpu_fallback_files = 0
+                cancelled_fingerprint_tasks = 0
                 # CPU-bound Python landmark work uses spawned processes.
                 # GPU files use threads and one independent shared backend per device.
                 use_process_pool = not using_gpu and worker_count > 1
@@ -953,7 +975,29 @@ class FingerprintComparisonWorker(QThread):
                                     "error": f"{type(exc).__name__}: {exc}",
                                 }
 
+                            attempts = outcome.get("attempts") or []
+                            fingerprint_profile_attempts += len(attempts)
+                            saw_gpu_attempt = False
+                            saw_cpu_retry = False
+                            for attempt in attempts:
+                                attempt_device = str(attempt.get("compute_device", "cpu"))
+                                attempt_decoder = attempt.get("decoder_metrics")
+                                attempt_fingerprint = attempt.get("fingerprint_metrics")
+                                _merge_metrics(decoder_work_metrics_total, attempt_decoder)
+                                _merge_metrics(fingerprint_work_metrics_total, attempt_fingerprint)
+                                if attempt_device != "cpu":
+                                    saw_gpu_attempt = True
+                                    _merge_metrics(
+                                        gpu_fingerprint_work_metrics_total,
+                                        attempt_fingerprint,
+                                    )
+                                elif saw_gpu_attempt:
+                                    saw_cpu_retry = True
+                            if saw_cpu_retry:
+                                gpu_fallback_files += 1
+
                             if outcome.get("cancelled") or self._cancelled.is_set():
+                                cancelled_fingerprint_tasks += 1
                                 summary["cancelled"] = True
                                 continue
 
@@ -1045,8 +1089,12 @@ class FingerprintComparisonWorker(QThread):
                     if using_gpu:
                         gpu_stage_seconds = max(1e-9, perf_counter() - gpu_stage_started)
                         total_backend_seconds = 0.0
+                        total_backend_lock_wait_seconds = 0.0
                         total_fft_frames = 0
                         total_fft_calls = 0
+                        total_fft_attempts = 0
+                        total_fft_failures = 0
+                        total_attempted_fft_frames = 0
                         for device_id, backend in gpu_backends.items():
                             stats_method = getattr(backend, "performance_stats", None)
                             if not callable(stats_method):
@@ -1054,21 +1102,33 @@ class FingerprintComparisonWorker(QThread):
                             stats = stats_method()
                             calls = int(stats.get("calls", 0))
                             frames = int(stats.get("frames", 0))
-                            backend_seconds = float(stats.get("seconds", 0.0))
+                            attempts_count = int(stats.get("attempts", calls))
+                            failures = int(stats.get("failures", 0))
+                            attempted_frames = int(stats.get("attempted_frames", frames))
+                            backend_seconds = float(stats.get("service_seconds", stats.get("seconds", 0.0)))
+                            lock_wait_seconds = float(stats.get("lock_wait_seconds", 0.0))
                             activity_percent = min(
                                 100.0,
                                 backend_seconds / gpu_stage_seconds * 100.0,
                             )
                             total_backend_seconds += backend_seconds
+                            total_backend_lock_wait_seconds += lock_wait_seconds
                             total_fft_frames += frames
                             total_fft_calls += calls
+                            total_fft_attempts += attempts_count
+                            total_fft_failures += failures
+                            total_attempted_fft_frames += attempted_frames
                             logger.info(
-                                "GPU FFT activity: %s (%s) | calls=%d | frames=%d | avg_batch=%.1f | backend_time=%.2fs | extraction_wall=%.2fs | backend_activity=%.1f%%",
+                                "GPU FFT activity: %s (%s) | calls=%d | attempts=%d | failures=%d | frames=%d | attempted_frames=%d | avg_batch=%.1f | lock_wait=%.2fs | backend_time=%.2fs | extraction_wall=%.2fs | backend_activity=%.1f%%",
                                 device_id,
                                 getattr(backend, "device_name", "GPU"),
                                 calls,
+                                attempts_count,
+                                failures,
                                 frames,
+                                attempted_frames,
                                 frames / calls if calls else 0.0,
+                                lock_wait_seconds,
                                 backend_seconds,
                                 gpu_stage_seconds,
                                 activity_percent,
@@ -1078,10 +1138,14 @@ class FingerprintComparisonWorker(QThread):
                             total_backend_seconds / gpu_stage_seconds * 100.0,
                         )
                         logger.info(
-                            "GPU FFT aggregate: devices=%d | calls=%d | frames=%d | backend_time=%.2fs | extraction_wall=%.2fs | summed_backend_activity=%.1f%%",
+                            "GPU FFT aggregate: devices=%d | calls=%d | attempts=%d | failures=%d | frames=%d | attempted_frames=%d | lock_wait=%.2fs | backend_service=%.2fs | extraction_wall=%.2fs | summed_backend_activity=%.1f%%",
                             len(gpu_backends),
                             total_fft_calls,
+                            total_fft_attempts,
+                            total_fft_failures,
                             total_fft_frames,
+                            total_attempted_fft_frames,
+                            total_backend_lock_wait_seconds,
                             total_backend_seconds,
                             gpu_stage_seconds,
                             aggregate_activity,
@@ -1140,6 +1204,24 @@ class FingerprintComparisonWorker(QThread):
                         peak_frames / peak_seconds if peak_seconds > 0 else 0.0,
                         landmark_candidates / landmark_seconds if landmark_seconds > 0 else 0.0,
                         fft_frames / stage_wall_seconds,
+                    )
+                    logger.info(
+                        "FFT worker contention: attempts=%d | failed_calls=%d | lock_wait=%.2fs | backend_service=%.2fs | call_wall=%.2fs | CPU_fallback_files=%d | cancelled_tasks=%d",
+                        int(gpu_fingerprint_work_metrics_total.get("fft_attempts", 0)),
+                        int(gpu_fingerprint_work_metrics_total.get("fft_failed_calls", 0)),
+                        float(gpu_fingerprint_work_metrics_total.get("fft_lock_wait_seconds", 0.0)),
+                        float(gpu_fingerprint_work_metrics_total.get("fft_backend_service_seconds", 0.0)),
+                        float(gpu_fingerprint_work_metrics_total.get("fft_call_seconds", 0.0)),
+                        gpu_fallback_files,
+                        cancelled_fingerprint_tasks,
+                    )
+                    logger.info(
+                        "Fingerprint attempted work: decoder_samples=%d | fft_frames=%d | fft_attempts=%d | profiled_files=%d | profiled_attempts=%d",
+                        int(decoder_work_metrics_total.get("decoder_samples", 0)),
+                        int(fingerprint_work_metrics_total.get("fft_frames", 0)),
+                        int(fingerprint_work_metrics_total.get("fft_attempts", 0)),
+                        fingerprint_profile_files,
+                        fingerprint_profile_attempts,
                     )
                     # Timings are summed across files and therefore include
                     # concurrent worker activity; they are not wall-clock slices.
