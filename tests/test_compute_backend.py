@@ -8,8 +8,8 @@ from music_similarity.compute_backend import resolve_compute_device
 class ComputeDeviceResolutionTests(unittest.TestCase):
     def test_auto_prefers_first_available_cuda_device(self):
         with patch("music_similarity.compute_backend.list_cuda_devices", return_value=([
-            {"device": "cuda:0", "name": "GPU 0"},
-            {"device": "cuda:1", "name": "GPU 1"},
+            {"device": "cuda:0", "name": "GPU 0", "backend": "cuda", "backend_name": "NVIDIA CUDA"},
+            {"device": "cuda:1", "name": "GPU 1", "backend": "cuda", "backend_name": "NVIDIA CUDA"},
         ], "available")):
             self.assertEqual(resolve_compute_device({"mode": "auto"}), "cuda:0")
 
