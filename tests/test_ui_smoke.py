@@ -124,6 +124,55 @@ class UiSmokeTests(unittest.TestCase):
             window.close()
             self.app.processEvents()
 
+    def test_folder_file_columns_rebalance_when_vertical_scrollbar_appears(self):
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        settings["ui"]["language"] = "en"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window = MainWindow(settings, Path(temp_dir) / "settings.json")
+            window.resize(1000, 650)
+            window.show()
+            self.app.processEvents()
+
+            rows = [
+                {
+                    "name": f"track_{index:03d}.wav",
+                    "folder": temp_dir,
+                    "extension": "wav",
+                    "duration_seconds": 30.0,
+                    "path": str(Path(temp_dir) / f"track_{index:03d}.wav"),
+                }
+                for index in range(160)
+            ]
+            window.files_model.append_rows(rows)
+            self.app.processEvents()
+            QTest.qWait(30)
+            self.app.processEvents()
+
+            self.assertTrue(window.files_view.verticalScrollBar().isVisible())
+            self.assertFalse(
+                window.files_view.horizontalScrollBar().isVisible(),
+                "The vertical scrollbar must not cause a horizontal scrollbar.",
+            )
+            self.assertLessEqual(
+                sum(window.files_view.columnWidth(column) for column in range(4)),
+                window.files_view.viewport().width(),
+            )
+
+            # Removing enough rows to hide the vertical scrollbar must expand
+            # the variable columns again without introducing horizontal overflow.
+            window.files_model.clear()
+            self.app.processEvents()
+            QTest.qWait(30)
+            self.app.processEvents()
+            self.assertFalse(window.files_view.verticalScrollBar().isVisible())
+            self.assertFalse(window.files_view.horizontalScrollBar().isVisible())
+            self.assertLessEqual(
+                sum(window.files_view.columnWidth(column) for column in range(4)),
+                window.files_view.viewport().width(),
+            )
+            window.close()
+            self.app.processEvents()
+
     def test_about_dialog_contains_clickable_github_link(self):
         settings = copy.deepcopy(DEFAULT_SETTINGS)
         settings["ui"]["language"] = "ko"
