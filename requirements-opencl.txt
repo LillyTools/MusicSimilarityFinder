@@ -1,0 +1,5 @@
+# Application-only packages for the Conda-based OpenCL environment.
+# NumPy, PyOpenCL, PyVkFFT, and PySide6/Qt are managed by conda-forge.
+mutagen>=1.47,<2
+av>=19.0.2,<20
+send2trash>=1.8,<3
