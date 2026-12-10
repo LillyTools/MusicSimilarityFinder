@@ -16,6 +16,10 @@ class ComputeSettingsTests(unittest.TestCase):
         self.assertEqual(DEFAULT_SETTINGS["compute"]["opencl_queues"], 2)
         self.assertEqual(DEFAULT_SETTINGS["compute"]["device_selection_version"], 0)
         self.assertEqual(DEFAULT_SETTINGS["parallel"]["gpu_workers"], "auto")
+        self.assertEqual(
+            DEFAULT_SETTINGS["comparison_filter"]["min_similarity_percent"],
+            0.0,
+        )
 
 
     def test_gpu_worker_count_is_migrated_and_clamped(self):
@@ -49,6 +53,46 @@ class ComputeSettingsTests(unittest.TestCase):
             with patch("music_similarity.settings.get_data_directory", return_value=data_dir):
                 settings, _ = load_settings()
         self.assertEqual(settings["compute"]["opencl_queues"], 2)
+
+    def test_minimum_similarity_percentage_defaults_clamps_and_rounds_to_tenth(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            settings_path = data_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps({"comparison_filter": {"min_similarity_percent": 83.26}}),
+                encoding="utf-8",
+            )
+            with patch("music_similarity.settings.get_data_directory", return_value=data_dir):
+                settings, _ = load_settings()
+        self.assertEqual(
+            settings["comparison_filter"]["min_similarity_percent"],
+            83.3,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            settings_path = data_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps({"comparison_filter": {"min_similarity_percent": 140}}),
+                encoding="utf-8",
+            )
+            with patch("music_similarity.settings.get_data_directory", return_value=data_dir):
+                settings, _ = load_settings()
+        self.assertEqual(
+            settings["comparison_filter"]["min_similarity_percent"],
+            100.0,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            settings_path = data_dir / "settings.json"
+            settings_path.write_text(json.dumps({}), encoding="utf-8")
+            with patch("music_similarity.settings.get_data_directory", return_value=data_dir):
+                settings, _ = load_settings()
+        self.assertEqual(
+            settings["comparison_filter"]["min_similarity_percent"],
+            0.0,
+        )
 
     def test_legacy_manual_mode_migrates_to_cuda_mode(self):
         with tempfile.TemporaryDirectory() as temp_dir:
